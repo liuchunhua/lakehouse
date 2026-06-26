@@ -1,0 +1,41 @@
+# Curvine cluster config - single-node with MinIO S3 as UFS backend
+format_master = false
+format_worker = false
+cluster_id = "lakehouse-curvine"
+
+[master]
+rpc_port = 8995
+web_port = 9000
+meta_dir = "./data/meta"
+audit_logging_enabled = true
+log = { level = "info", log_dir = "./logs", file_name = "master.log" }
+
+[journal]
+rpc_port = 8996
+journal_addrs = [
+    {id = 1, hostname = "curvine-master", port = 8996}
+]
+journal_dir = "./data/journal"
+
+[worker]
+hostname = "curvine-worker"
+rpc_port = 8997
+web_port = 9001
+dir_reserved = "10GB"
+data_dir = [
+    "[SSD]/data/data1",
+]
+log = { level = "info", log_dir = "./logs", file_name = "worker.log" }
+
+[client]
+master_addrs = [
+    { hostname = "curvine-master", port = 8995 }
+]
+
+[fuse]
+debug = false
+
+[log]
+level = "info"
+log_dir = "./logs"
+file_name = "client.log"

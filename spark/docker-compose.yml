@@ -30,12 +30,18 @@ services:
       - ../jars/iceberg-aws-bundle-1.12.0-SNAPSHOT.jar:/opt/spark/jars/iceberg-aws-bundle-1.12.0-SNAPSHOT.jar:ro
       - ../jars/lance-spark-bundle-4.1_2.13-0.5.0.jar:/opt/spark/jars/lance-spark-bundle-4.1_2.13-0.5.0.jar:ro
       - ../jars/lance-namespace-polaris-0.3.0-bundle.jar:/opt/spark/jars/lance-namespace-polaris-0.3.0-bundle.jar:ro
+      - ../jars/curvine-hadoop-0.2.0-shade.jar:/opt/spark/jars/curvine-hadoop-0.2.0-shade.jar:ro
+      - ../jars/hadoop-aws-3.4.2.jar:/opt/spark/jars/hadoop-aws-3.4.2.jar:ro
+      - ../jars/aws-java-sdk-bundle-1.12.720.jar:/opt/spark/jars/aws-java-sdk-bundle-1.12.720.jar:ro
+      - ../jars/aws-v2-s3-transfer-manager-2.29.52.jar:/opt/spark/jars/aws-v2-s3-transfer-manager-2.29.52.jar:ro
       - ../assets/spark/entrypoint-token.sh:/opt/spark/entrypoint-token.sh:ro
     networks:
       - spark_default
-      - lakehouse_default
+      - curvine_net
     environment:
       AWS_EC2_METADATA_DISABLED: "true"
+      AWS_ACCESS_KEY_ID: "minio_root"
+      AWS_SECRET_ACCESS_KEY: "minio123"
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:4040"]
       interval: 5s
@@ -45,5 +51,6 @@ services:
 networks:
   spark_default:
     driver: bridge
-  lakehouse_default:
+  curvine_net:
+    name: lakehouse_default
     external: true

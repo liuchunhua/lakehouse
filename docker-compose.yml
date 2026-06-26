@@ -160,6 +160,121 @@ services:
         curl --fail-with-body -s -H "Authorization: Bearer $$TOKEN" -H "Content-Type: application/json" -X PUT http://polaris:8181/api/management/v1/catalogs/lakehouse_catalog/catalog-roles/catalog_admin/grants -d '{"type":"catalog","privilege":"CATALOG_MANAGE_CONTENT"}' &&
         echo Setup complete.
 
+  # Curvine Master: metadata management + Raft coordination
+  curvine-master:
+    image: localhost/curvine:latest
+    container_name: curvine-master
+    hostname: curvine-master
+    ports:
+      - "8995:8995"
+      - "8996:8996"
+      - "9002:9000"
+    environment:
+      - ORPC_BIND_HOSTNAME=0.0.0.0
+      - CURVINE_CONF_FILE=/app/curvine/conf/curvine-cluster.toml
+      - POD_IP=curvine-master
+      - AWS_ACCESS_KEY_ID=minio_root
+      - AWS_SECRET_ACCESS_KEY=minio123
+    volumes:
+      - type: bind
+        source: ./curvine/conf/curvine-cluster.toml
+        target: /app/curvine/conf/curvine-cluster.toml
+      - curvine-meta:/app/curvine/data/meta
+      - curvine-journal:/app/curvine/data/journal
+      - curvine-logs:/app/curvine/logs
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:9000/api/overview"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    command: ["master", "start"]
+
+  # Curvine Worker: data storage + caching
+  curvine-worker:
+    image: localhost/curvine:latest
+    container_name: curvine-worker
+    hostname: curvine-worker
+    ports:
+      - "8997:8997"
+      - "9003:9001"
+    environment:
+      - ORPC_BIND_HOSTNAME=0.0.0.0
+      - CURVINE_CONF_FILE=/app/curvine/conf/curvine-cluster.toml
+      - POD_IP=curvine-worker
+      - AWS_ACCESS_KEY_ID=minio_root
+      - AWS_SECRET_ACCESS_KEY=minio123
+    volumes:
+      - type: bind
+        source: ./curvine/conf/curvine-cluster.toml
+        target: /app/curvine/conf/curvine-cluster.toml
+      - curvine-data:/app/curvine/data/data1
+      - curvine-logs:/app/curvine/logs
+    depends_on:
+      curvine-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:9001/metrics"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    command: ["worker", "start"]
+
+  # Curvine Init: mount MinIO S3 as UFS after master is ready
+  curvine-init:
+    image: localhost/curvine:latest
+    depends_on:
+      curvine-master:
+        condition: service_healthy
+    environment:
+      - ORPC_BIND_HOSTNAME=0.0.0.0
+      - CURVINE_CONF_FILE=/app/curvine/conf/curvine-cluster.toml
+      - POD_IP=curvine-init
+    volumes:
+      - type: bind
+        source: ./curvine/conf/curvine-cluster.toml
+        target: /app/curvine/conf/curvine-cluster.toml
+    entrypoint: "/bin/sh"
+    command:
+      - "-c"
+      - |
+        echo "Mounting MinIO S3 bucket as Curvine UFS..."
+        cv mount \
+          "s3://lakehouse-bucket/" \
+          "/data" \
+          --config "s3.endpoint_url=http://minio:9000" \
+          --config "s3.region_name=us-west-2" \
+          --config "s3.credentials.access=minio_root" \
+          --config "s3.credentials.secret=minio123" \
+          --config "s3.force.path.style=true" \
+          --provider opendal \
+          --write-type fs_mode \
+          --ttl-ms 7d \
+          --check-path-consist false
+        echo ""
+        echo "Mount complete. Listing mount table..."
+        cv mount --check
+        echo ""
+        echo "Listing root directory..."
+        cv fs ls /
+        echo ""
+        echo "Curvine UFS mount to MinIO complete."
+    restart: "no"
+
 volumes:
   minio-data:
   postgres-data:
+  curvine-meta:
+  curvine-journal:
+  curvine-data:
+  curvine-logs:
+
+networks:
+  default:
+    name: lakehouse_default

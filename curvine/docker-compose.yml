@@ -1,0 +1,132 @@
+# Curvine: AI-Native & Cloud-Native FS with MinIO S3 backend
+# Single-node deployment, connects to existing MinIO in the lakehouse network
+
+x-podman:
+  in_pod: false
+
+services:
+
+  # Curvine Master: metadata management + Raft coordination
+  curvine-master:
+    image: localhost/curvine:latest
+    container_name: curvine-master
+    hostname: curvine-master
+    ports:
+      - "8995:8995"   # Master RPC
+      - "8996:8996"   # Journal/Raft
+      - "9002:9000"   # Master Web UI (avoid MinIO 9000 conflict)
+    environment:
+      - ORPC_BIND_HOSTNAME=0.0.0.0
+      - CURVINE_CONF_FILE=/app/curvine/conf/curvine-cluster.toml
+      - POD_IP=curvine-master
+    volumes:
+      - type: bind
+        source: ./conf/curvine-cluster.toml
+        target: /app/curvine/conf/curvine-cluster.toml
+      - curvine-meta:/app/curvine/data/meta
+      - curvine-journal:/app/curvine/data/journal
+      - curvine-logs:/app/curvine/logs
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+      - curvine_default
+      - lakehouse_default
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:9000/q/health"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    command: ["master", "start"]
+
+  # Curvine Worker: data storage + caching
+  curvine-worker:
+    image: localhost/curvine:latest
+    container_name: curvine-worker
+    hostname: curvine-worker
+    ports:
+      - "8997:8997"   # Worker RPC
+      - "9003:9001"   # Worker Web UI
+    environment:
+      - ORPC_BIND_HOSTNAME=0.0.0.0
+      - CURVINE_CONF_FILE=/app/curvine/conf/curvine-cluster.toml
+      - POD_IP=curvine-worker
+    volumes:
+      - type: bind
+        source: ./conf/curvine-cluster.toml
+        target: /app/curvine/conf/curvine-cluster.toml
+      - curvine-data:/app/curvine/data/data1
+      - curvine-logs:/app/curvine/logs
+    depends_on:
+      curvine-master:
+        condition: service_healthy
+    networks:
+      - curvine_default
+      - lakehouse_default
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:9001/q/health"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    command: ["worker", "start"]
+
+  # Curvine Init: mount MinIO S3 as UFS after master is ready
+  curvine-init:
+    image: localhost/curvine:latest
+    depends_on:
+      curvine-master:
+        condition: service_healthy
+    networks:
+      - curvine_default
+      - lakehouse_default
+    environment:
+      - ORPC_BIND_HOSTNAME=0.0.0.0
+      - CURVINE_CONF_FILE=/app/curvine/conf/curvine-cluster.toml
+      - POD_IP=curvine-init
+    volumes:
+      - type: bind
+        source: ./conf/curvine-cluster.toml
+        target: /app/curvine/conf/curvine-cluster.toml
+    entrypoint: "/bin/sh"
+    command:
+      - "-c"
+      - |
+        echo "Mounting MinIO S3 bucket as Curvine UFS..."
+        cv mount \
+          "s3://lakehouse-bucket/" \
+          "/" \
+          --config "s3.endpoint_url=http://minio:9000" \
+          --config "s3.region_name=us-west-2" \
+          --config "s3.credentials.access=minio_root" \
+          --config "s3.credentials.secret=m1n1opwd" \
+          --config "s3.force.path.style=true" \
+          --provider opendal \
+          --write-type fs_mode \
+          --ttl-ms 7d \
+          --no-check-path-consist
+        echo ""
+        echo "Mount complete. Listing mount table..."
+        cv mount --check
+        echo ""
+        echo "Listing root directory..."
+        cv fs ls /
+        echo ""
+        echo "Curvine UFS mount to MinIO complete. Ready for Spark/Iceberg access."
+    restart: "no"
+
+networks:
+  curvine_default:
+    driver: bridge
+  lakehouse_default:
+    name: lakehouse_default
+    external: true
+
+volumes:
+  curvine-meta:
+  curvine-journal:
+  curvine-data:
+  curvine-logs:

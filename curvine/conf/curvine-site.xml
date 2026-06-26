@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?xml-stylesheet type="text/xsl" href="configuration.xsl"?>
+
+<!--
+  Curvine client configuration for Spark transparent cache acceleration.
+  Curvine caches data from MinIO S3, intercepts S3A reads through S3aProxyFileSystem.
+-->
+<configuration>
+    <!-- Curvine master connection -->
+    <property>
+        <name>fs.cv.default.master_addrs</name>
+        <value>curvine-master:8995</value>
+    </property>
+
+    <!-- Use memory as primary storage type for cache -->
+    <property>
+        <name>fs.cv.storage_type</name>
+        <value>MEM</value>
+    </property>
+
+    <!-- Enable short-circuit for local reads -->
+    <property>
+        <name>fs.cv.short_circuit</name>
+        <value>true</value>
+    </property>
+
+    <!-- Fallback to direct S3 if Curvine read fails -->
+    <property>
+        <name>fs.cv.enable_fallback_read_ufs</name>
+        <value>true</value>
+    </property>
+
+    <property>
+        <name>fs.cv.replicas</name>
+        <value>1</value>
+    </property>
+
+    <property>
+        <name>fs.cv.log_level</name>
+        <value>info</value>
+    </property>
+
+    <property>
+        <name>fs.cv.log_dir</name>
+        <value>stderr</value>
+    </property>
+
+    <property>
+        <name>fs.cv.log_file_name</name>
+        <value>curvine-spark.log</value>
+    </property>
+
+    <property>
+        <name>fs.cv.max_log_files</name>
+        <value>3</value>
+    </property>
+
+    <property>
+        <name>io.file.buffer.size</name>
+        <value>131072</value>
+    </property>
+</configuration>
