@@ -12,6 +12,25 @@
 - **Apache Spark** - 分布式计算引擎，支持 SQL 查询和数据处理
 - **Apache Iceberg** - 开放表格式，提供 ACID 事务和时间旅行能力
 - **Lance** - 高性能列式数据格式，适用于 AI/ML 工作负载
+- **Curvine** - AI-Native & Cloud-Native 高性能分布式缓存文件系统，为对象存储提供 POSIX 语义和多层缓存加速
+
+## 💡 透明缓存架构
+
+Curvine 通过 `S3aProxyFileSystem` 提供对 Spark 的透明缓存加速：
+
+```
+Spark 读取 Iceberg/Lance 数据文件
+        ↓
+S3aProxyFileSystem.open()
+        ↓
+   [Hit] → Curvine 缓存返回 (内存/SSD)
+   [Miss] → 从 MinIO S3 拉取 → 写入缓存 → 返回
+```
+
+- **零代码修改**: Spark 仍然使用 `s3a://` 协议读取 Iceberg 表，无需更改 SQL 或存储路径
+- **自动回退**: 缓存读取失败时自动回退到直接读取 MinIO
+- **Polaris**: 作为 Catalog 元数据服务，不产生数据文件 I/O，无需缓存
+- **Spark**: 所有通过 Iceberg Catalog 读取的 Parquet/Lance 数据文件自动缓存
 
 ## 🏗️ 架构组件
 
@@ -23,6 +42,8 @@
 | PostgreSQL | 5432 | 元数据持久化存储 |
 | Polaris | 8181 (API), 8182 (Management), 5005 (Debug) | 元数据管理服务 |
 | Spark SQL | 4040-4045 | SQL 查询引擎 |
+| Curvine Master | 8995 (RPC), 8996 (Raft), 9002 (Web) | 元数据管理 + Raft 协调 |
+| Curvine Worker | 8997 (RPC), 9003 (Web) | 数据存储 + 多层缓存 |
 
 ### 目录结构
 
@@ -50,6 +71,10 @@ lakehouse/
     │   └── simple-setup-config.yaml
     └── spark/
         └── entrypoint-token.sh # Spark 启动脚本
+└── curvine/                    # Curvine 分布式缓存模块
+    ├── docker-compose.yml      # Curvine 独立编排
+    └── conf/
+        └── curvine-cluster.toml  # Curvine 集群配置
 ```
 
 ## 🚀 快速开始
@@ -72,6 +97,9 @@ docker compose up -d
 1. MinIO 和 PostgreSQL 首先启动
 2. Polaris 等待数据库就绪后启动
 3. Spark SQL 在所有服务完成后启动
+4. Curvine Master 等待 MinIO 就绪后启动
+5. Curvine Worker 等待 Master 就绪后启动
+6. Curvine Init 自动挂载 MinIO S3 桶为 UFS
 
 ### 分步启动（可选）
 
@@ -89,6 +117,9 @@ cd ../polaris && docker compose up -d
 
 # 4. 启动 Spark
 cd ../spark && docker compose up -d
+
+# 5. 启动 Curvine
+cd ../curvine && docker compose up -d
 ```
 
 ## 🔧 配置说明
@@ -100,12 +131,22 @@ cd ../spark && docker compose up -d
 | MinIO | `minio_root` | `minio123` |
 | PostgreSQL | `postgres` | `postgres123` |
 | Polaris | `root` | `s3cr3t` |
+| Curvine | N/A (RPC) | N/A |
 
 ### MinIO 配置
 
 - API 端点：`http://localhost:9000`
 - 控制台：`http://localhost:9001`
 - 默认桶：`lakehouse-bucket`
+
+### Curvine 配置
+
+- Master RPC：`http://localhost:8995`
+- Master Web UI：`http://localhost:9002`
+- Worker RPC：`http://localhost:8997`
+- Worker Web UI：`http://localhost:9003`
+- UFS 挂载：MinIO S3 `s3://lakehouse-bucket/` → Curvine `/`
+- 缓存策略：内存 / SSD 多层缓存（可通过 `curvine-cluster.toml` 调整）
 
 ### Polaris 配置
 
@@ -132,6 +173,57 @@ Spark SQL 已预配置以下扩展：
 使用凭据登录：
 - Username: `minio_root`
 - Password: `minio123`
+
+### 使用 Curvine CLI
+
+进入 Curvine Master 容器操作分布式文件系统：
+
+```bash
+# 查看挂载表
+podman exec curvine-master cv mount --check
+
+# 查看文件系统根目录
+podman exec curvine-master cv fs ls /
+
+# 创建目录
+podman exec curvine-master cv fs mkdir /mydata
+
+# 查看集群状态
+podman exec curvine-master cv report
+
+# 查看完整帮助
+podman exec curvine-master cv --help
+```
+
+Curvine 通过 OpenDAL 连接 MinIO S3 作为底层存储（UFS），提供:
+- 对 MinIO 对象存储的 POSIX 语义访问
+- 内存 + SSD 多层缓存加速
+- 与 Spark/Iceberg 的无缝集成
+
+### 透明缓存加速
+
+Spark 通过 `S3aProxyFileSystem` 实现对 Iceberg/Lance 数据读取的透明缓存：
+
+```sql
+-- 零代码修改，SQL 完全透明
+SELECT * FROM polaris.test_ns.my_table;
+-- ↑ 读取 s3a:// 数据文件时自动走 Curvine 缓存
+--   Cache Hit:  Worker 本地内存/SSD 返回
+--   Cache Miss: 从 MinIO 拉取 → 缓存 → 返回
+```
+
+关键配置（已在 `entrypoint-token.sh` 中预配置）：
+- `spark.hadoop.fs.s3a.impl=io.curvine.S3aProxyFileSystem` — 代理 S3A 读取
+- `spark.hadoop.fs.cv.default.master_addrs=curvine-master:8995` — 连接 Curvine
+- `spark.hadoop.fs.cv.enable_fallback_read_ufs=true` — 缓存读取失败自动回退到 MinIO
+- `spark.hadoop.fs.cv.storage_type=MEM` — 内存优先缓存
+
+缓存加速范围：
+- ✅ Iceberg Parquet 数据文件读取
+- ✅ Lance 数据文件读取
+- ❌ 写入操作仍直接写入 MinIO（缓存只读加速）
+
+Polaris 是纯元数据 Catalog 服务，不产生数据文件 I/O，不需要缓存加速。
 
 ### 使用 Spark SQL
 
@@ -279,3 +371,4 @@ docker compose down -v
 - [Apache Spark 文档](https://spark.apache.org/)
 - [MinIO 文档](https://min.io/docs/)
 - [Lance 文档](https://lancedb.github.io/lance/)
+- [Curvine 文档](https://curvineio.github.io/docs/Overview/instroduction)
