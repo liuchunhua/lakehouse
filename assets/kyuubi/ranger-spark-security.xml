@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Kyuubi Spark AuthZ plugin -> Ranger PDP remote-mode client configuration.
+  Mounted at $SPARK_CONF_DIR (/opt/spark/conf/ranger-spark-security.xml).
+  See docs/kyuubi-spark-deploy-plan.md section 6.5.
+  X-Forwarded-User value "spark" is the ENGINE CALLER identity (PDP
+  delegation.users=spark allows it to request on behalf of session users
+  admin/analyst/hive); it is not the session user.
+-->
+<configuration>
+  <property>
+    <name>ranger.plugin.spark.service.name</name>
+    <value>lakehouse_spark</value>
+  </property>
+  <property>
+    <name>ranger.authz.remote.pdp.url</name>
+    <value>http://ranger-pdp:6500</value>
+  </property>
+  <property>
+    <name>ranger.authz.remote.authn.type</name>
+    <value>header</value>
+  </property>
+  <property>
+    <name>ranger.authz.remote.authn.header.X-Forwarded-User</name>
+    <value>spark</value>
+  </property>
+  <property>
+    <name>ranger.plugin.spark.authorize.in.single.call</name>
+    <value>true</value>
+  </property>
+</configuration>

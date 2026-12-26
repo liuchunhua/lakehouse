@@ -1,0 +1,38 @@
+# Ranger PDP site configuration (rendered to ranger-pdp-site.xml at container start).
+# Local development only: header authn trusts the caller; do not expose outside trusted network.
+# Source: docs/ranger-deploy-plan.md section 6.3. No Solr; Ranger audit disabled.
+
+ranger.pdp.port: "6500"
+ranger.pdp.log.dir: "/var/log/ranger/pdp"
+ranger.pdp.http2.enabled: "true"
+
+# Inbound authentication: Kyuubi/Spark plugin sends X-Forwarded-User: spark
+ranger.pdp.authn.types: "header"
+ranger.pdp.authn.header.enabled: true
+ranger.pdp.authn.header.username: "X-Forwarded-User"
+ranger.pdp.authn.jwt.enabled: false
+ranger.pdp.authn.kerberos.enabled: false
+
+# TLS disabled for local dev
+ranger.pdp.ssl.enabled: false
+
+# Policy source: Ranger Admin
+ranger.authz.app.type: ranger-pdp
+ranger.authz.init.services: "lakehouse_spark"
+ranger.authz.default.policy.rest.url: "${RANGER_ADMIN_URL}"
+ranger.authz.default.policy.rest.client.username: "${RANGER_ADMIN_USER}"
+ranger.authz.default.policy.rest.client.password: "${RANGER_ADMIN_PASSWORD}"
+ranger.authz.default.policy.pollIntervalMs: "5000"
+ranger.authz.default.policy.cache.dir: "/var/ranger/cache/pdp"
+
+# Service type mapping (Kyuubi remote mode sends serviceType=null; PDP resolves it here)
+ranger.authz.service.lakehouse_spark.servicetype: hive
+
+# The engine caller may request decisions on behalf of session users
+ranger.pdp.service.lakehouse_spark.delegation.users: spark
+
+# No Solr in this stack; Ranger 2.9 PDP has no PostgreSQL audit destination.
+ranger.authz.audit.is.enabled: false
+
+# User-based policies only for now; group resolution from Ranger UserStore is deferred
+ranger.authz.default.use.rangerGroups: false

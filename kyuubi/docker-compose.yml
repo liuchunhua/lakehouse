@@ -1,0 +1,258 @@
+#
+# New-stack base layer: MinIO + PostgreSQL + Polaris 1.10.0
+# Project name: lakehouse_kyuubi
+#
+# NOTE: this host's Podman does not run healthchecks automatically, and
+# podman-compose maps `depends_on` to Podman `--requires`, which fails when a
+# dependency one-shot container has already exited. Therefore this compose
+# file intentionally has NO cross-service depends_on; ordering is handled by
+# kyuubi/up.sh (sequential `up -d` / `run --rm --no-deps` with real readiness
+# polling). healthcheck definitions remain for manual verification:
+#   podman healthcheck run lakehouse_kyuubi_<service>_1
+#
+# Local development credentials only - not for production.
+# Old prototype files/root compose and old volumes are intentionally untouched.
+#
+
+x-polaris-db-env: &polaris-db-env
+  POLARIS_PERSISTENCE_TYPE: relational-jdbc
+  QUARKUS_DATASOURCE_DB_KIND: postgresql
+  QUARKUS_DATASOURCE_JDBC_URL: jdbc:postgresql://postgres:5432/POLARIS?currentSchema=polaris_schema
+  QUARKUS_DATASOURCE_USERNAME: postgres
+  QUARKUS_DATASOURCE_PASSWORD: postgres123
+  # Override the image default (POLARIS_SCHEMA) so admin-tool and server share polaris_schema
+  QUARKUS_DATASOURCE_JDBC_ADDITIONAL_JDBC_PROPERTIES_CURRENTSCHEMA: polaris_schema
+  # Static S3 credentials for the MinIO catalog (stsUnavailable=true, no STS)
+  AWS_REGION: us-west-2
+  AWS_ACCESS_KEY_ID: minio_root
+  AWS_SECRET_ACCESS_KEY: minio123
+
+services:
+
+  minio:
+    image: docker.1ms.run/pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    environment:
+      MINIO_ROOT_USER: minio_root
+      MINIO_ROOT_PASSWORD: minio123
+    command:
+      - "server"
+      - "/data"
+      - "--console-address"
+      - ":9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  minio-setup:
+    image: docker.1ms.run/pgsty/mc:RELEASE.2026-12-26T00-00-00Z
+    environment:
+      MC_CONFIG_DIR: /tmp/mc-config
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        mc alias set pol http://minio:9000 minio_root minio123 &&
+        mc mb pol/lakehouse-bucket --ignore-existing &&
+        mc ls pol/lakehouse-bucket &&
+        echo "minio-setup: bucket lakehouse-bucket ready"
+    restart: "no"
+
+  postgres:
+    image: docker.io/library/postgres:18.4
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres123
+      POSTGRES_DB: POLARIS
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d POLARIS"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  postgres-init:
+    image: docker.io/library/postgres:18.4
+    environment:
+      PGPASSWORD: postgres123
+      PAGER: cat
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        psql -X -h postgres -U postgres -d POLARIS -v ON_ERROR_STOP=1 -P pager=off -c "CREATE SCHEMA IF NOT EXISTS polaris_schema AUTHORIZATION postgres;" &&
+        psql -X -h postgres -U postgres -d POLARIS -v ON_ERROR_STOP=1 -P pager=off -A -t -c "SELECT 'schema polaris_schema present' FROM information_schema.schemata WHERE schema_name = 'polaris_schema';" &&
+        echo "postgres-init: schema polaris_schema ready"
+    restart: "no"
+
+  polaris-bootstrap:
+    image: docker.1ms.run/apache/polaris-admin-tool:1.10.0
+    environment:
+      <<: *polaris-db-env
+    command:
+      - "bootstrap"
+      - "--realm=POLARIS"
+      - "--credential=POLARIS,root,s3cr3t"
+    restart: "no"
+
+  polaris:
+    image: docker.1ms.run/apache/polaris:1.10.0
+    ports:
+      - "127.0.0.1:8181:8181"
+      - "127.0.0.1:8182:8182"
+    environment:
+      <<: *polaris-db-env
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8182/q/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+
+  polaris-setup:
+    image: docker.1ms.run/alpine/curl:8.19.0
+    volumes:
+      - ../assets/polaris/init-polaris.sh:/usr/local/bin/init-polaris.sh:ro
+    environment:
+      POLARIS_URL: http://polaris:8181
+      POLARIS_REALM: POLARIS
+      POLARIS_CATALOG_NAME: lakehouse_catalog
+      POLARIS_CLIENT_ID: root
+      POLARIS_CLIENT_SECRET: s3cr3t
+      POLARIS_CATALOG_ADMIN_ROLE: catalog_admin
+      POLARIS_STORAGE_TYPE: S3
+      POLARIS_BASE_LOCATION: s3://lakehouse-bucket
+      POLARIS_ENDPOINT: http://minio:9000
+      POLARIS_REGION: us-west-2
+      POLARIS_PROBE_NAMESPACE: probe_setup_ok
+    entrypoint: ["/bin/sh", "/usr/local/bin/init-polaris.sh"]
+    restart: "no"
+
+#
+# Ranger 2.9.0 layer (docs/ranger-deploy-plan.md sections 6.1):
+# reuses the existing postgres service; NO ranger-db / ranger-solr,
+# no new volumes, no cross-service depends_on. Orchestration is done by
+# ranger/up.sh (sequential up -d / run -T --rm --no-deps with real
+# readiness polling, manual healthcheck refresh at the end).
+#
+  ranger-admin:
+    image: docker.1ms.run/apache/ranger:2.9.0
+    hostname: ranger-admin
+    ports:
+      - "127.0.0.1:6080:6080"
+    environment:
+      # 现有基础层 PostgreSQL 的超级用户密码（postgres 用户）
+      POSTGRES_PASSWORD: postgres123
+      # 在现有 PostgreSQL 中新建的 Ranger 库用户与密码
+      RANGER_DB_USER: rangeradmin
+      RANGER_DB_PASSWORD: rangerR0cks!
+    volumes:
+      # 覆盖镜像内置 install.properties：db_host=postgres, audit_store=none
+      - ../assets/ranger/ranger-admin-install.properties:/home/ranger/scripts/ranger-admin-install.properties:ro
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf -u admin:rangerR0cks! http://localhost:6080/service/public/v2/api/servicedef >/dev/null"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 180s
+
+  ranger-pdp:
+    image: localhost/ranger-pdp:2.9.0
+    hostname: ranger-pdp
+    ports:
+      - "127.0.0.1:6500:6500"
+    environment:
+      RANGER_PDP_SITE_YAML: /etc/ranger/pdp/ranger-pdp-site.yaml
+      RANGER_ADMIN_URL: http://ranger-admin:6080
+      RANGER_ADMIN_USER: admin
+      RANGER_ADMIN_PASSWORD: rangerR0cks!
+      RANGER_PDP_MAX_HEAP_SIZE: 512m
+    volumes:
+      - ../assets/ranger/ranger-pdp-site.yaml:/etc/ranger/pdp/ranger-pdp-site.yaml:ro
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:6500/health/ready >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  ranger-setup:
+    image: localhost/ranger-pdp:2.9.0
+    entrypoint: ["/opt/venv/bin/python3", "/setup/ranger-setup.py", "setup"]
+    environment:
+      RANGER_ADMIN_URL: http://ranger-admin:6080
+      RANGER_ADMIN_USER: admin
+      RANGER_ADMIN_PASSWORD: rangerR0cks!
+      RANGER_SERVICE_NAME: lakehouse_spark
+    volumes:
+      - ../assets/ranger/ranger-setup.py:/setup/ranger-setup.py:ro
+    restart: "no"
+
+  ranger-verify:
+    image: localhost/ranger-pdp:2.9.0
+    entrypoint: ["/opt/venv/bin/python3", "/setup/ranger-setup.py", "verify"]
+    environment:
+      RANGER_ADMIN_URL: http://ranger-admin:6080
+      RANGER_ADMIN_USER: admin
+      RANGER_ADMIN_PASSWORD: rangerR0cks!
+      RANGER_PDP_URL: http://ranger-pdp:6500
+      RANGER_PDP_CALLER: spark
+      RANGER_SERVICE_NAME: lakehouse_spark
+    volumes:
+      - ../assets/ranger/ranger-setup.py:/setup/ranger-setup.py:ro
+    restart: "no"
+
+#
+# Kyuubi 1.13.0 + Spark 3.5.10 layer (docs/kyuubi-spark-deploy-plan.md):
+# single derived image (Spark base + Kyuubi release); Kyuubi launches per-user
+# local Spark engines. No new volumes, no cross-service depends_on;
+# orchestrated by kyuubi-server/up.sh.
+# Local development only: kyuubi.authentication=NONE, ports bound to
+# 127.0.0.1 only. Do not expose outside this host.
+#
+  kyuubi:
+    image: localhost/kyuubi-spark:1.13.0
+    hostname: kyuubi
+    ports:
+      - "127.0.0.1:10009:10009"
+      - "127.0.0.1:10099:10099"
+    environment:
+      HOME: /home/kyuubi
+      KYUUBI_HOME: /opt/kyuubi
+      KYUUBI_CONF_DIR: /opt/kyuubi/conf
+      KYUUBI_LOG_DIR: /opt/kyuubi/logs
+      KYUUBI_PID_DIR: /opt/kyuubi/pid
+      KYUUBI_WORK_DIR_ROOT: /opt/kyuubi/work
+      SPARK_HOME: /opt/spark
+      JAVA_HOME: /opt/java/openjdk
+      AWS_REGION: us-west-2
+    volumes:
+      - ../assets/kyuubi/kyuubi-defaults.conf:/opt/kyuubi/conf/kyuubi-defaults.conf:ro
+      - ../assets/kyuubi/kyuubi-env.sh:/opt/kyuubi/conf/kyuubi-env.sh:ro
+      - ../assets/kyuubi/ranger-spark-security.xml:/opt/spark/conf/ranger-spark-security.xml:ro
+      - ../jars/iceberg-spark-runtime-3.5_2.12-1.12.0.jar:/opt/spark/jars/iceberg-spark-runtime-3.5_2.12-1.12.0.jar:ro
+      - ../jars/iceberg-aws-bundle-1.12.0.jar:/opt/spark/jars/iceberg-aws-bundle-1.12.0.jar:ro
+      - ../jars/kyuubi-spark-authz-shaded_2.12-1.13.0.jar:/opt/spark/jars/kyuubi-spark-authz-shaded_2.12-1.13.0.jar:ro
+      - ../kyuubi-server/seed.sql:/opt/kyuubi/seed.sql:ro
+    mem_limit: 3g
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/10009'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+volumes:
+  minio-data:
+  postgres-data:
