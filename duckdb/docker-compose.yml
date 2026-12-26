@@ -1,0 +1,32 @@
+# DuckDB Python 服务
+services:
+  duckdb:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lakehouse-duckdb
+    environment:
+      # Polaris 配置
+      - POLARIS_URI=http://polaris:8181
+      - POLARIS_REALM=POLARIS
+      - POLARIS_CLIENT_ID=root
+      - POLARIS_CLIENT_SECRET=***
+      - POLARIS_CATALOG=lakehouse_catalog
+      # MinIO 配置
+      - MINIO_ENDPOINT=http://minio:9000
+      - MINIO_ACCESS_KEY=minio_root
+      - MINIO_SECRET_KEY=***
+      - MINIO_REGION=us-west-2
+    ports:
+      - "8888:8888"
+    volumes:
+      - ./notebooks:/data/notebooks
+      - ./data:/data
+    depends_on:
+      polaris:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    stdin_open: true
+    tty: true
+    command: ["python3"]
