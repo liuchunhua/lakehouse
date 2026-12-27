@@ -2,7 +2,7 @@
 
 > 状态：**已实现并通过验收**（实现子代理 + lead 独立复核，2026-12-26）。本文档是当前运行态的设计记录与运行手册补充；历史 NONE/Thrift 阶段的验收结果保留在 [kyuubi-spark-deploy-plan.md](./kyuubi-spark-deploy-plan.md) 第 12 节，属历史记录。
 >
-> **2026-12-27 更新**：(1) Spark 引擎由 USER 级（每用户一个）改为 **GROUP 级共享**（所有用户 → 组 `spark` → 单引擎），起因是第 4 个 principal 必 OOM 的实证，设计与验证见第 10.5 节；(2) 证据目录由 `/tmp` 迁至 `/mnt/STORE/lakehouse-evidence/`，本文第 10.1–10.4 节引用的 `/tmp` 路径是**历史记录**，文件已在主机重启后丢失（见第 12 节）；(3) `keycloak/up.sh` 冷启动 JWKS 检查已修复。验收基线由 verify 49 / lead 28 变为 **verify 50 / lead 91**。
+> **2026-12-27 更新**：(1) Spark 引擎由 USER 级（每用户一个）改为 **GROUP 级共享**（所有用户 → 组 `spark` → 单引擎），起因是第 4 个 principal 必 OOM 的实证，设计与验证见第 10.5 节；(2) 证据目录由 `/tmp` 迁至 `/mnt/STORE/lakehouse-evidence/`，本文第 10.1–10.4 节引用的 `/tmp` 路径是**历史记录**，文件已在主机重启后丢失（见第 12 节）；(3) `keycloak/up.sh` 冷启动 JWKS 检查已修复；(4) 按用户要求，column mask 类型由 `MASK_HASH` 改为 `MASK_SHOW_FIRST_4`（见 10.6），同一轮重新验收仍为 **verify 50 / lead 91**。
 >
 > 范围：为现有 `lakehouse_kyuubi` 栈新增 **Keycloak 26.8.4 认证层**（复用现有 PostgreSQL），并把 Kyuubi 从 `authentication=NONE` + Thrift(10009)/REST(10099) 双前端，改为 **REST-only（仅 10099）+ Keycloak Bearer（`authentication=CUSTOM`）** 模式。不改动 MinIO/PostgreSQL/Polaris/Ranger 的运行配置、策略与数据。
 >
@@ -70,7 +70,7 @@ Kyuubi Server 1.13.0（REST-only :10099，仅 127.0.0.1）
 | A5 | PG 复用 | 现有 postgres 容器新建独立 `keycloak` 库 + `keycloak` 角色 | 与 `ranger` 同样模式：不新增容器/卷；`up.sh` 幂等 CREATE IF NOT EXISTS 语义，绝不 DROP；`POLARIS`/`ranger` 未触碰（`/tmp/keycloak-deploy/databases-after.txt`） |
 | A6 | 客户端拓扑 | `kyuubi-rest`（public，PKCE+Device 属性）、`kyuubi-local-cli`（confidential，Direct Grant，仅开发）、`kyuubi-automation`（confidential，client-credentials） | 交互式应用应走授权码/PKCE；本地脚本无法起浏览器才用 Direct Grant，并显式限定 client；自动化用 CC grant。provider 同时校验 `azp ∈ {三个 client}` 与 `aud ∋ kyuubi` |
 | A7 | 口令管理 | `keycloak/up.sh` 首跑生成 `keycloak/.secrets.env`（0600，Git 忽略）；`setup.py` 每次把本地用户口令同步为该文件值 | 无硬编码口令入 Git；重复执行幂等（用户口令以 `.secrets.env` 为准重置，token helper 恒可用）；文档与日志均不打印值 |
-| A8 | session user sign | **禁用**（不写 `kyuubi.session.user.sign.enabled=true`） | Kyuubi 1.13.0 + AuthZ 1.13.0 实测：开启后引擎启动失败 `Invalid user identifier [null]`（引擎初始 SparkSession 的 AuthZ 检查先于 SparkOperation 设置 per-statement local property）。认证仍在 Gateway REST 层强制；verify K12c 固化该约定，防止误开 |
+| A8 | session user sign | **已启用**（2026-12-27 晚；`kyuubi.session.user.sign.enabled=true` + 4 个 init SQL 键钉空 + ignore list 10 个 `.*` 通配项） | 此前开启后引擎启动失败 `Invalid user identifier [null]`：引擎默认启动 SQL（`kyuubi.engine.initialize.sql=SHOW DATABASES`）在创建 SparkSession 时执行、不在任何语句上下文里，AuthZ 直接拒绝。纯配置 workaround 已实测生效（10.7），verify K12c 守护。边界：签名不是引擎认证，直连引擎并自带密钥对的客户端可通过（第 11 节第 2 条） |
 | A9 | 管理端点 | `kyuubi.server.administrators=admin` | CUSTOM 模式下 admins 判定基于认证后的用户名；只有 admin token 可调 `/admin/sessions`（KA6a=200、KA6b analyst=403、automation service-account=403） |
 
 ## 4. Keycloak 配置（realm `lakehouse`）
@@ -116,12 +116,17 @@ kyuubi.authentication=CUSTOM
 kyuubi.authentication.custom.bearer.class=com.lakehouse.kyuubi.auth.KeycloakBearerProvider
 kyuubi.server.administrators=admin
 # kyuubi.authentication.custom.class（Basic）刻意不设置 → Bearer-only
-# kyuubi.session.user.sign.enabled 刻意不开启 → Kyuubi 1.13 引擎启动缺陷，见 A8
+# 会话用户签名（2026-12-27 晚启用）——必须与下面 4 个空 init SQL 键一起存在，见 A8 / 10.7
+kyuubi.session.user.sign.enabled=true
+kyuubi.engine.initialize.sql=
+kyuubi.engine.spark.initialize.sql=
+kyuubi.engine.session.initialize.sql=
+kyuubi.session.engine.spark.initialize.sql=
 kyuubi.engine.share.level=GROUP                                    # 2026-12-27 起（原 USER）
 hadoop.security.group.mapping=com.lakehouse.kyuubi.group.KeycloakEngineGroupMapping
 ```
 
-其余（`PT10M` 空闲 TTL、`conf.ignore/restrict.list`、Spark/Iceberg/AuthZ/Polaris 参数）与旧方案一致，未变。组映射插件自身的配置（`KEYCLOAK_ENGINE_GROUP_MODE=static`、`STATIC_MAP`、`DEFAULT=spark`）写在 Compose 环境变量里——Server 与 Engine 同容器，只有环境变量能同时到达二者（详见 AGENTS.md 第 2 节）。
+其余（`PT10M` 空闲 TTL、Spark/Iceberg/AuthZ/Polaris 参数）与旧方案一致，未变；`kyuubi.session.conf.ignore.list` 在原 6 个资源键之后追加了保护签名开关与 init SQL 键的 10 个 `.*` 前缀通配项（10.7），`kyuubi.session.conf.restrict.list` 未变。组映射插件自身的配置（`KEYCLOAK_ENGINE_GROUP_MODE=static`、`STATIC_MAP`、`DEFAULT=spark`）写在 Compose 环境变量里——Server 与 Engine 同容器，只有环境变量能同时到达二者（详见 AGENTS.md 第 2 节）。
 
 ## 7. 认证 provider（`kyuubi-auth-keycloak/`）
 
@@ -242,14 +247,33 @@ bash kyuubi-server/up.sh     # 构建/启动 Kyuubi（REST-only），Bearer 种�
 - 插件自测 `keycloak-engine-group-mapping/test.sh` 79 PASS。
 
 **同日发现的其它事实**：
-- `MASK_HASH` 是无盐 `md5(原值)`（三个值与本地 `md5sum` 逐一吻合，`JOIN ... ON email = md5('候选值')` 可确认猜测）。脱敏在投影/谓词/排序/分组/聚合/子查询/CTE/临时视图/函数包装上一致生效（17 个绕过探测无一泄漏原值），但对可枚举值不保密。
+- `MASK_HASH` 是无盐 `md5(原值)`（三个值与本地 `md5sum` 逐一吻合，`JOIN ... ON email = md5('候选值')` 可确认猜测）。脱敏在投影/谓词/排序/分组/聚合/子查询/CTE/临时视图/函数包装上一致生效（17 个绕过探测无一泄漏原值），但对可枚举值不保密。**该策略已于 2026-12-27 改为 `MASK_SHOW_FIRST_4`，当前事实见 10.6。**
 - 数据面是单一信任域：所有用户共用 Polaris `root` principal 与 MinIO root 凭据，Ranger AuthZ 是唯一权限执行点。
 - restrict key 走 REST session-open 被 Kyuubi 以 **HTTP 500**（非 400）拒绝，功能正确。
+
+### 10.6 MASK_HASH → MASK_SHOW_FIRST_4（2026-12-27）
+
+- 需求：按用户要求，将 analyst 的 `analytics.customers.email` 的脱敏类型从 `MASK_HASH` 改为 `MASK_SHOW_FIRST_4`。
+- 变更：`lh-analyst-mask-email`（id=77）的 `dataMaskType` 改为 `MASK_SHOW_FIRST_4`，资源/用户/access 不变；`ranger-setup.py` 同步；策略仍 11 条（`lh-*` 5 条）、无 public allow；未重启 Kyuubi/Keycloak（仅 PDP 策略热更新）。
+- 结果：analyst `SELECT * FROM analytics.customers` 返回 3 行，email 为 `alicxUxxxxxxxUxxx`、`bob@xxxxxxxUxxx`、`caroxUxxxxxxxUxxx`（保留前 4 字符，其余掩码），不再返回 MD5；admin 仍见原始 email；hive 仍被拒绝。
+- 验证：`bash ranger/up.sh` rc=0（`created=0 updated=5 retired=0`，PDP `masking-analyst-email` = `ALLOW/ALLOW + MASK_SHOW_FIRST_4`）；`verify.sh` **50 PASS / 0 FAIL**；lead 复核 **91 PASS / 0 FAIL**（D1–D17、I1–I7、H6/I8、K 段跨用户探测均通过，`oom_kill` 0→0、引擎 1 个）。证据：`/mnt/STORE/lakehouse-evidence/ranger-mask-show-first4/`，详见 [ranger-deploy-plan.md](./ranger-deploy-plan.md) 14.7。
+- 边界：前 4 个字符仍可见（`bob@...` 暴露 `@`），不是强保密；其他 mask 类型/列/表/行过滤未验证；本次改动尚未提交 Git。
+
+### 10.7 会话用户签名启用（2026-12-27 晚）
+
+- 需求：按“方案 A（纯配置）”开启 `kyuubi.session.user.sign.enabled` 并验证。
+- 根因修正：`Invalid user identifier [null]` 的触发点是引擎**默认启动 SQL**（`kyuubi.engine.initialize.sql=SHOW DATABASES`，即 `kyuubi.engine.spark.initialize.sql` 的回退值）在 `SparkSQLEngine.createSpark` 创建 SparkSession 时执行——不在任何语句上下文里，线程级 `kyuubi.session.user` 尚未设置，`RuleAuthorization` → `AuthZUtils.getAuthzUgi` 直接拒绝。任何非空启动/会话初始化 SQL 都同样失败；上游 master 仍未修。
+- 变更：`assets/kyuubi/kyuubi-defaults.conf`——`kyuubi.session.user.sign.enabled=true`；`kyuubi.engine.initialize.sql`、`kyuubi.engine.spark.initialize.sql`、`kyuubi.engine.session.initialize.sql`、`kyuubi.session.engine.spark.initialize.sql` 四键钉空；`kyuubi.session.conf.ignore.list` 追加 10 个 `.*` 前缀通配项（签名开关与 8 个 init 键的 `kyuubi.*`/`spark.kyuubi.*` 两种写法）。相对方案 A 的三点修正：① 通配项是必要的——`SessionManager.validateKey` 比较 trim 之前的键，尾随空格别名随后被 trim 并覆盖服务端值（实测对照键 `spark.sql.shuffle.partitions =8` 让引擎启动参数变成了 8，服务端配置是 4）；② 这些键**只能放 ignore list**——Server 每次引擎 OpenSession 都下发 `kyuubi.session.user.sign.enabled=true`，list 会转发给引擎，restrict 会让引擎拒绝所有会话（此前评审里“restrict 也可”的说法有误）；③ `kyuubi.engine.session.initialize.sql` 不在原方案清单里（`createSpark` 是两段 `++`，会话段还会回退到它），已补。`kyuubi-server/verify.sh` K12c 改为复合检查（静态配置 + 引擎启动参数 + 走私键被忽略，保持 50 项）；仓库外 lead 脚本 J7 同步翻转（保持 91 项）。
+- 验证（证据 `/mnt/STORE/lakehouse-evidence/session-user-sign/`）：`bash kyuubi-server/up.sh` exit 0，冷启动 `SELECT 1` 4 秒内成功，verify **50 PASS / 0 FAIL**；lead **91 PASS / 0 FAIL**（`LEAD_PROBE_4TH_ENGINE=1`，最终容器状态上跑了两次，`oom_kill` 0，其它层容器 StartedAt 未变）；引擎启动参数仅 `spark.kyuubi.session.user.sign.enabled=true` + 4 个空 init 键，引擎日志无 `[null]`；冷启动探针：带 16 个走私键（9 个尾随空格别名）的 admin 会话拉起引擎，受保护的 14 个全部被 Server 记为 ignored，会话内 SQL 正常，analyst 仍脱敏、finance 被拒；运行时 `SET spark.kyuubi.session.user.sign.enabled=false` 不影响校验（analyst 仍脱敏）；引擎直连负向测试见第 11 节第 2 条。
+- 排障备注：`podman restart` 后不要只用 TCP 端口判就绪（podman 端口转发先于后端就绪，会得到 `Connection reset by peer`），要等 `GET /api/v1/ping` 返回 401/200。
+- 同场发现的既有缺口（与本次改动无关，均未修复）：`count(*)`/常量投影绕过表权限（第 11 节第 16 条）、restrict list 尾随空格绕过（第 11 节第 17 条）。本次改动尚未提交 Git。
 
 ## 11. 已知限制与生产边界（如实记录）
 
 1. **无 TLS**：Keycloak 与 Kyuubi REST 都是明文 HTTP，仅靠 `127.0.0.1` 绑定隔离。Kyuubi 1.13 REST 前端无原生 TLS 配置，生产必须加 HTTPS 反向代理（同时为 Keycloak 配真实证书与 `sslRequired`）。
-2. **`session.user.sign` 禁用**：Kyuubi 1.13.0 开启 `kyuubi.session.user.sign.enabled=true` 导致引擎启动 `Invalid user identifier [null]`（AuthZ 插件在 per-statement local property 设置前先行校验）。当前引擎信任 Kyuubi Server 传入的会话用户（loopback、容器内引擎）。**不要写成已启用/已验证**；升级 Kyuubi 后可重新评估（verify K12c 会拦截误开）。
+2. **`session.user.sign` 的边界（2026-12-27 晚已启用）**：启用与验证见 10.7。要如实理解的边界：引擎校验签名所用的公钥随会话下发（`kyuubi.session.sign.publickey`），引擎侧不钉住 Server 公钥——容器内用原生 Thrift 客户端直连引擎实测，无签名字段、签名与用户名不符、只有公钥无签名、垃圾公钥都被拒（首条语句失败、无数据行），但**自带一对密钥的直连客户端可以通过校验**并以任意用户身份执行 SQL（以 `admin` 身份读到原始 email；以 `analyst` 身份仍只得到脱敏值，Ranger 对被声明的用户照常生效）。因此签名只是 Server→引擎链路的完整性校验，不是引擎认证；引擎 Thrift 端口必须继续对不可信方不可达（当前仅 podman 网络内，宿主机不可达、未发布）。密钥对是 Server 进程级的，重启即换。上游设计目标（KYUUBI #3839）是防止用户在引擎内跑 Scala/Python 脚本时篡改 `kyuubi.session.user`。
+16. **`count(*)`/常量投影绕过表权限（2026-12-27 晚实测，未修复）**：任何已认证用户可对任意无权限表 `SELECT count(*)`/`SELECT 1 ... LIMIT n` 取得行数，并可带 `WHERE` 谓词统计行数（盲推断）、以报错差异探测表是否存在；`SELECT *`/引用列的聚合仍被正确拒绝。机制在 Kyuubi AuthZ 的权限提取（`PrivilegesBuilder.buildQuery` 对输出与输入无关的 `Project` 不下探），与签名改动无关（旧配置下已复现）。详见 AGENTS.md 第 6 节第 22 条。
+17. **restrict list 尾随空格绕过（2026-12-27 晚实测，未修复）**：`kyuubi.session.conf.restrict.list` 为精确匹配，带尾随空格的别名可绕过并到达引擎启动参数（实测 `spark.sql.runSQLOnFiles =true`，无害值）。详见 AGENTS.md 第 6 节第 23 条；是否补 `.*` 通配由用户决定。
 3. **Direct Access Grants 仅限开发**：`kyuubi-local-cli` + `sslRequired=none` 是本地脚本便利手段；生产应删除该 client，交互走 `kyuubi-rest` 授权码/PKCE，自动化走 `kyuubi-automation`。
 4. **PKCE/Device flow 未端到端实测**：`kyuubi-rest` 已配置 PKCE(S256)+Device Code 属性，但本轮没有真实浏览器/设备流程验证；只验证了 token 会被 provider 接受同一 `azp` 白名单。
 5. **Kyuubi 1.13 REST 标记 experimental**：接口/行为可能随版本变化；`rest_sql.py` 与 skill 按其当前契约实现。
@@ -259,7 +283,7 @@ bash kyuubi-server/up.sh     # 构建/启动 Kyuubi（REST-only），Bearer 种�
 9. **Keycloak 组/角色 ≠ Ranger 权限**：realm 目前只用扁平用户；Ranger 策略仍按用户名授予，Keycloak 侧加组/角色不会自动映射到 Ranger。
 10. **RS256-only**：realm 换签名算法（ES256/PS256）会使 provider 全部拒绝；密钥轮换依赖 JWKS 缓存刷新窗口。
 11. **口令同步语义**：`setup.py` 每次运行会把三个本地用户口令 reset 为 `.secrets.env` 当前值——手工在 Keycloak UI 改密会被覆盖回去。
-12. **`MASK_HASH` 不保密（2026-12-27 实测）**：等于无盐 `md5(原值)`，可对候选值做 MD5 反查确认；对 email 这类低熵值几乎无保护。换 `MASK_NULL`/`MASK_REDACTED` 或带盐表达式待用户决定。
+12. **`MASK_SHOW_FIRST_4` 的可见性（2026-12-27 更新）**：当前保留前 4 个字符（本数据 `alic`/`bob@`/`caro`），其余按 `x`/`X`/`n`/`U` 掩码；历史 `MASK_HASH`（无盐 MD5）已于同日替换。前 4 字符仍可见，且 `bob@...` 会暴露 `@`，不是强保密；如再换 `MASK_NULL`/`MASK_REDACTED` 待用户决定。
 13. **GROUP 共享的信任边界（2026-12-27）**：所有认证用户（含无策略的 `hive`、`kyuubi-automation` 服务账号、未来任何新用户）共用**一个** Spark 引擎，`KEYCLOAK_ENGINE_GROUP_DEFAULT=spark` 使未知用户也落入该引擎；隔离完全依靠 Ranger AuthZ 按线程级 `kyuubi.session.user` 判定。跨用户共享面已验证 `CACHE TABLE`/`global_temp`/会话 temp view/SQL conf/并发身份；accumulator/broadcast、大结果集、长稳 soak 未验证。`session.user.sign` 仍禁用，引擎身份完全由 Server 传入。
 14. **数据面单一信任域**：所有用户共用 Polaris `root` principal 与 MinIO root 凭据（无 vended credentials、无 STS）；Polaris 只做元数据目录，不做权限判定；Ranger AuthZ 是唯一权限执行点。生产化必须改为 per-user principal 或 vended credentials。
 15. **证据持久化**：`/tmp` 随主机重启清空，2026-12-27 已丢失一次全部历史证据；各脚本默认已改到 `/mnt/STORE/lakehouse-evidence/`。
@@ -275,9 +299,9 @@ bash kyuubi-server/up.sh     # 构建/启动 Kyuubi（REST-only），Bearer 种�
 1. HTTPS 反代（Keycloak + Kyuubi REST 同域名），realm `sslRequired` 恢复；移除 `kyuubi-local-cli`。
 2. Keycloak 生产 profile（非 `start-dev`）、DB 备份策略、Admin Console 网络隔离/SSO。
 3. 短 access token TTL + 需要时接 introspection/撤销。
-4. 升级 Kyuubi 后复测 `session.user.sign`，评估引擎侧二次身份校验。
+4. ~~升级 Kyuubi 后复测 `session.user.sign`~~ 已于 2026-12-27 晚以纯配置 workaround 启用并验证（10.7）。改为：**修复 `count(*)`/常量投影绕过表权限**（第 11 节第 16 条）与 **restrict list 尾随空格绕过**（第 11 节第 17 条），均待用户决定。
 5. 真实浏览器 PKCE 与 Device Code 端到端演练（`kyuubi-rest` client）。
 6. 如需审计/合规：Ranger 审计目的地、Keycloak 事件日志出口。
-7. 把 `MASK_HASH` 换成真正保密的脱敏（`MASK_NULL`/`MASK_REDACTED` 或带盐表达式），由用户决定（第 11 节第 12 条）。
+7. 评估 `MASK_SHOW_FIRST_4` 前 4 字符的可见性，并视需要在 `MASK_NULL`/`MASK_REDACTED` 等更强脱敏之间选择，由用户决定（第 11 节第 12 条）。
 8. 数据面去单一信任域：per-user Polaris principal 或 vended credentials，让 Polaris/MinIO 也成为权限执行点（第 11 节第 14 条）。
 9. GROUP 共享的长稳 soak、大结果集与 accumulator/broadcast 跨用户行为尚未验证。

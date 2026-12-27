@@ -1,6 +1,6 @@
 # Ranger 2.9.0 部署方案（复用现有 PostgreSQL、不使用 Solr）
 
-> 状态：已执行并通过验收（2026-12-26，修订版；含 Kyuubi 接入阶段的默认策略收紧；2026-12-27 增加 analyst email 列脱敏）｜ 日期：2026-12-26（列脱敏更新 2026-12-27）
+> 状态：已执行并通过验收（2026-12-26，修订版；含 Kyuubi 接入阶段的默认策略收紧；2026-12-27 增加 analyst email 列脱敏，随后将 mask 类型改为 `MASK_SHOW_FIRST_4`）｜ 日期：2026-12-26（列脱敏/掩码类型更新 2026-12-27）
 >
 > **2026-12-27 补充**：(1) 第 14 节及各处引用的 `/tmp/...` 证据已随当日主机关机**全部丢失**，证据根目录现为 `/mnt/STORE/lakehouse-evidence/`；当日复跑 `ranger/up.sh` rc=0，策略仍 11 条 / `lh-*` 5 条 / 无 public allow / `lh-analyst-mask-email` 到位 / 旧 deny 已退役。(2) **`MASK_HASH` 是无盐 `md5(原值)`**——analyst 看到的值与本地 `md5sum` 逐一吻合，`JOIN ... ON email = md5('候选值')` 可确认猜测；脱敏实现本身健壮（17 个绕过探测无一泄漏原值），但对可枚举的 email 几乎不保密，是否改为 `MASK_NULL`/`MASK_REDACTED` 待用户决定。(3) Spark 引擎已改为 GROUP 级单引擎，Ranger 授权仍按每条语句的 `kyuubi.session.user` 判定，策略无需变动（见 keycloak-kyuubi-rest-plan.md 第 10.5 节）。
 >
@@ -8,7 +8,9 @@
 >
 > **后续变更（2026-12-26，Kyuubi 1.13 接入阶段）**：发现 Admin 自动默认策略中的 `groups=["public"]` 允许项会使 Ranger `_any`（Kyuubi 的 `SHOW`/`USE`）对所有用户放行，造成 namespace 可见性泄漏与 `USE` 越权。`ranger-setup.py` 已增加自动收紧：将三条默认策略的 public allow 项改为 `admin`（不删策略、不改资源）；策略总数仍为 11。详见 6.4、14.4、14.5 与 [Kyuubi 接入方案](./kyuubi-spark-deploy-plan.md)。
 >
-> **后续变更（2026-12-27，列脱敏）**：`analyst` 的 `analytics.customers.email` 不再使用显式 deny，而由 Masking 策略 `lh-analyst-mask-email`（`policyType=1`、`MASK_HASH`）在读取时返回 MD5；旧 `lh-analyst-deny-email` 已退役（Ranger 的显式 deny 优先于数据脱敏）。`ranger-setup.py` 已同步为幂等替换，策略总数仍为 11（5 条 `lh-*`）。详见 6.4、9.2、14.6。
+> **后续变更（2026-12-27，列脱敏）**：`analyst` 的 `analytics.customers.email` 不再使用显式 deny，而由 Masking 策略 `lh-analyst-mask-email`（`policyType=1`）脱敏；旧 `lh-analyst-deny-email` 已退役（Ranger 的显式 deny 优先于数据脱敏）。`ranger-setup.py` 已同步为幂等替换，策略总数仍为 11（5 条 `lh-*`）。详见 6.4、9.2、14.6。
+>
+> **后续变更（2026-12-27，`MASK_HASH` → `MASK_SHOW_FIRST_4`）**：按用户要求，`lh-analyst-mask-email` 的 `dataMaskType` 已由 `MASK_HASH` 改为 `MASK_SHOW_FIRST_4`：保留前 4 个字符，其余按 Ranger/Kyuubi 掩码表达式替换为 `x`/`X`/`n`/`U`。analyst 的 `SELECT * FROM analytics.customers` 现返回 `alicxUxxxxxxxUxxx`、`bob@xxxxxxxUxxx`、`caroxUxxxxxxxUxxx`，不再返回 MD5；策略 11 条 / `lh-*` 5 条 / 无 public allow 不变。详见 14.7（本次改动尚未提交 Git）。
 >
 > 范围：Ranger Admin 2.9.0 + Ranger PDP 2.9.0 + 复用现有 PostgreSQL 18.4 + Kyuubi Spark AuthZ 的 Ranger 服务与初始策略；**不部署 Solr，也不部署独立的 ranger-db 容器**。
 >
@@ -384,12 +386,12 @@ ranger.authz.default.use.rangerGroups: false
 | `lh-admin-udf` | `database=*`, `udf=*` | `admin` | 同上 | 覆盖 UDF/临时函数类操作 |
 | `lh-admin-url` | `url=*`（`isRecursive=true`） | `admin` | 同上 | 覆盖 URI 类操作 |
 | `lh-analyst-select` | `database=analytics`, `table=*`, `column=*` | `analyst` | `select` | analyst 只读 `analytics` 命名空间；其他命名空间默认拒绝 |
-| `lh-analyst-mask-email` | `database=analytics`, `table=customers`, `column=email` | `analyst` | `select`（**Masking**，`MASK_HASH`） | 查询 `email` 时由 Kyuubi 改写为 `md5(cast(email as string))`；取代旧的 `lh-analyst-deny-email` |
+| `lh-analyst-mask-email` | `database=analytics`, `table=customers`, `column=email` | `analyst` | `select`（**Masking**，`MASK_SHOW_FIRST_4`） | 查询 `email` 时保留前 4 字符（如 `alic`、`bob@`、`caro`），其余按 `x`/`X`/`n`/`U` 掩码；2026-12-27 由 `MASK_HASH` 改为当前类型，取代旧的 `lh-analyst-deny-email` |
 
 说明：
 
 - 策略结构参照 Kyuubi 1.13 测试用策略（数据库/表/列、UDF、URL 分开），避免表级、UDF、URL 请求因缺少对应资源类型被误拒。
-- `lh-analyst-mask-email` 是唯一的 Masking 策略（`policyType=1`，`dataMaskPolicyItems` 中 `dataMaskType=MASK_HASH`）。Ranger 的显式 deny 优先于数据脱敏，因此旧 `lh-analyst-deny-email` 已退役；`ranger-setup.py` 在发现该旧策略时会删除它，避免重新引入 deny 覆盖 mask。
+- `lh-analyst-mask-email` 是唯一的 Masking 策略（`policyType=1`，`dataMaskPolicyItems` 中 `dataMaskType=MASK_SHOW_FIRST_4`；2026-12-27 由 `MASK_HASH` 改为当前类型）。Ranger 的显式 deny 优先于数据脱敏，因此旧 `lh-analyst-deny-email` 已退役；`ranger-setup.py` 在发现该旧策略时会删除它，避免重新引入 deny 覆盖 mask。
 - 策略中的 `groups`、`roles` 留空；`delegateAdmin` 对 admin 为 true、对 analyst 为 false。
 - `isAuditEnabled=true` 是 Ranger 策略元数据，不改变本方案关闭 PDP 审计的结果。
 - `ranger-setup.py` 对策略按名称 upsert（不存在则 POST，存在则用当前 id PUT）；按上述规则删除与 `lh-admin-*` 冲突的可识别自动默认策略，并把已知默认策略的 public allow 项收紧为 `admin`-only；不改 demo 服务，也不改其他非 `lh-*` 用户策略；重跑不会产生重复策略，并会修正受管策略的漂移及 public 项回归。
@@ -559,7 +561,7 @@ step 5  podman healthcheck run ranger-admin/ranger-pdp（本机需手工刷新�
 | P2 | `admin` | `database:analytics` | `create` | ALLOW / 200 | 覆盖 DDL 服务权限（可选，若实现验证） |
 | P3 | `analyst` | `table:analytics/customers` | `select` | ALLOW / 200 | 表级只读允许 |
 | P4 | `analyst` | `column:analytics/customers/id` | `select` | ALLOW / 200 | 列级允许 |
-| P5 | `analyst` | `column:analytics/customers/email` | `select` | ALLOW / 200（`dataMask=MASK_HASH`） | 列脱敏取代显式拒绝；返回 mask 元数据 |
+| P5 | `analyst` | `column:analytics/customers/email` | `select` | ALLOW / 200（`dataMask=MASK_SHOW_FIRST_4`） | 列脱敏取代显式拒绝；返回 mask 元数据 |
 | P6 | `analyst` | `table:finance/accounts` | `select` | DENY / 200 | 无对应 allow，默认拒绝 |
 | P7 | `analyst` | `table:analytics/customers` | `update` | DENY / 200 | analyst 无写权限 |
 | P8 | 不传用户头，body 用户 `analyst` | `column:analytics/customers/id` | `select` | HTTP 401 | PDP 拒绝未认证调用 |
@@ -581,7 +583,7 @@ step 5  podman healthcheck run ranger-admin/ranger-pdp（本机需手工刷新�
 
 > P2 属于 DDL 权限覆盖检查，可作为附加项；如当前资源模型/策略匹配出现差异，以实际 Kyuubi 下一阶段请求为准调整，不影响 P1/P3–P9 的核心验收。
 >
-> 除 P5 顶层列决策外，`ranger-setup.py verify` 还执行 `masking-analyst-email` 检查，采用 Kyuubi 1.13 相同的子资源请求形态：`{"name":"table:analytics/customers","subResources":["column:email"]}`；期望顶层 `decision=ALLOW`、`subResources.column:email.access.decision=ALLOW` 且 `dataMask.maskType=MASK_HASH`。
+> 除 P5 顶层列决策外，`ranger-setup.py verify` 还执行 `masking-analyst-email` 检查，采用 Kyuubi 1.13 相同的子资源请求形态：`{"name":"table:analytics/customers","subResources":["column:email"]}`；期望顶层 `decision=ALLOW`、`subResources.column:email.access.decision=ALLOW` 且 `dataMask.maskType=MASK_SHOW_FIRST_4`。
 
 ### 9.3 审计与无 Solr 说明
 
@@ -684,8 +686,8 @@ step 5  podman healthcheck run ranger-admin/ranger-pdp（本机需手工刷新�
 | 策略用户 | Admin 自动创建 `analyst`（id=16）；`admin` 为内置用户 |
 | 审计 | Admin `ranger.audit.source.type=none`；`/service/xaudit/access_audit` 200 且 0 条；PDP `audit.is.enabled=false`；Admin/PDP 日志 Solr 提及数 0 |
 | PDP | `/health/ready`、`/health/live` 均 200；渲染配置 `lakehouse_spark→hive`、delegation `spark`、audit false |
-| 决策 | P1/P3/P4/P5 ALLOW；P6/P7 DENY；P8 401；P9 403；可选 P2 也 ALLOW；`masking-analyst-email` 子资源检查为 ALLOW + `MASK_HASH`（2026-12-27 更新；实现子代理与 lead 独立验证通过） |
-| 列脱敏 | 2026-12-27：analyst 的 `SELECT *` / `SELECT email` 返回 3 行，`email` 为 MD5（与原始 email 的 `md5()` 一致），不返回 `example.com` 原值；admin 仍返回原始 email；hive 仍被拒绝 |
+| 决策 | P1/P3/P4/P5 ALLOW；P6/P7 DENY；P8 401；P9 403；可选 P2 也 ALLOW；`masking-analyst-email` 子资源检查为 ALLOW + `MASK_SHOW_FIRST_4`（2026-12-27 更新；实现子代理与 lead 独立验证通过） |
+| 列脱敏 | 2026-12-27：analyst 的 `SELECT *` / `SELECT email` 返回 3 行，`email` 为 `MASK_SHOW_FIRST_4` 输出（保留前 4 字符，如 `alicxUxxxxxxxUxxx`），不返回完整 `example.com` 原值；admin 仍返回原始 email；hive 仍被拒绝。详见 14.7 |
 | PostgreSQL | `ranger` 库 owner `rangeradmin`；`rangeradmin` 角色存在；`x_service` 中 `lakehouse_spark` = 1；`POLARIS`、`polaris_schema` 仍在；Polaris `/q/health` 200、MinIO health 200 |
 | 幂等 | 2026-12-27 复跑 `bash ranger/up.sh` 退出 0，`created=0 updated=5 retired=0`；`x_service`=1、`lh-*`=5 不重复 |
 | 重启 | lead 执行 `podman restart ranger-admin ranger-pdp` 后再跑 `up.sh` 退出 0，Admin API 约 4 秒就绪，verify 通过 |
@@ -718,7 +720,7 @@ step 5  podman healthcheck run ranger-admin/ranger-pdp（本机需手工刷新�
 
 - 未在**全新空数据库**上从零重跑完整部署流程（当前实例完成首次建库；3010 自动化在活环境等价场景验证）；建议后续新环境部署时复核。
 - 未单独执行 R4（完整临时新增/恢复测试策略）与 R5（修改 YAML 后重启）；PDP 策略热刷新仅通过冲突策略重建场景间接观察到。
-- Kyuubi 1.13 + Spark 3.5.10 全链路、`SHOW`/`USE` 的 `_any` 请求已在后续 [Kyuubi 接入方案](./kyuubi-spark-deploy-plan.md) 阶段验证（含本次默认策略 public 项收紧）；行过滤、组策略仍未验证；列脱敏已于 2026-12-27 对 analyst 的 `analytics.customers.email` 验证（`MASK_HASH`，见 14.6），其他列/表与 mask 类型未验证。
+- Kyuubi 1.13 + Spark 3.5.10 全链路、`SHOW`/`USE` 的 `_any` 请求已在后续 [Kyuubi 接入方案](./kyuubi-spark-deploy-plan.md) 阶段验证（含本次默认策略 public 项收紧）；行过滤、组策略仍未验证；列脱敏已于 2026-12-27 对 analyst 的 `analytics.customers.email` 验证（当前 `MASK_SHOW_FIRST_4`，见 14.7；先前 `MASK_HASH` 为历史，见 14.6），其他列/表与 mask 类型未验证。
 - 审计恢复未做；Ranger 2.9 PDP 无 PostgreSQL 审计目的地，后续如需要必须另行引入受支持目的地。
 - 剩余 6 条 Admin 自动默认策略仍保留（未整条删除）；其中 `all - database`、`default database tables columns`、`Information_schema database tables columns` 的 public 允许项已收紧为 admin-only，其余仍授予 `spark`/`{OWNER}`。后续如需彻底移除默认策略，可另做最小权限评估。
 
@@ -746,6 +748,22 @@ step 5  podman healthcheck run ranger-admin/ranger-pdp（本机需手工刷新�
 **证据**：`/tmp/ranger-policies-before-masking-20261227.json`、`/tmp/ranger-policies-after-masking-20261227.json`、`/tmp/ranger-mask-after-deny-pdp.json`、`/tmp/ranger-mask-up.log`、`/tmp/kyuubi-mask-verify/`（含 `verify-mask.log`、独立 `final_analyst_star.out`/`final_admin_star.out` 与 `verify/` 目录）。
 
 **已知边界/未验证**：仅 `analyst` + `analytics.customers.email` + `MASK_HASH`。`MASK_HASH` 是确定性 MD5，邮箱空间小，生产可被枚举反查；如需更强隐私可改用 `MASK_NULL` 或 `CUSTOM`。未验证其他 mask 类型、其他列/表或行过滤；未重启 Kyuubi/Keycloak（仅策略热更新）；本次未重新执行 ranger-admin/admin 重建等 R2/R3 回归（属于既有基线，非本次策略变更范围）。
+
+### 14.7 MASK_HASH → MASK_SHOW_FIRST_4（2026-12-27）
+
+**需求与结论**：按用户要求，将 `lh-analyst-mask-email` 的 `dataMaskType` 从 `MASK_HASH` 改为 `MASK_SHOW_FIRST_4`。Kyuubi 1.13 AuthZ 的 `MASK_SHOW_FIRST_4` 从第 5 个字符起执行 `regexp_replace`（A-Z→`X`、a-z→`x`、0-9→`n`、其他→`U`），即保留前 4 个字符、其余掩码；不再是无盐 MD5。
+
+**执行**：`bash ranger/up.sh` rc=0；`ranger-setup.py` 更新受管策略（`lh-analyst-mask-email` id=77），`created=0 updated=5 retired=0`；`ranger-verify` 确认 `masking-analyst-email` 子资源为 `ALLOW/ALLOW + MASK_SHOW_FIRST_4`；策略仍 11 条（`lh-*` 5 条）、无 public allow；未重启 Kyuubi/Keycloak（仅 PDP 热刷新）。
+
+**Kyuubi 实测（analyst）**：`SELECT * FROM analytics.customers` 返回 3 行：`1 Alice alicxUxxxxxxxUxxx`、`2 Bob bob@xxxxxxxUxxx`、`3 Carol caroxUxxxxxxxUxxx`（保留前 4 字符，`bob@` 的 `@` 可见；无 `example.com`）。admin 仍见原始 email；hive 仍被拒。
+
+**验收**：
+- `bash kyuubi-server/verify.sh`：**PASS=50 FAIL=0 WARN=0**（K7a/K7b、K13-2/K13-3 已改为新掩码断言）。
+- `LEAD_PROBE_4TH_ENGINE=1 bash /mnt/STORE/lakehouse-evidence/kyuubi-auth-lead-verify/lead-checks.sh mask-show-first4`：**PASS=91 FAIL=0**（D1–D17 绕过探测、I1–I7 推断探测、H6/I8 策略与 PDP 审计、K 段跨用户/缓存/global_temp 均通过；`oom_kill` 0→0、引擎 1 个）。
+
+**证据**：`/mnt/STORE/lakehouse-evidence/ranger-mask-show-first4/`（`ranger-up.log`、`verify.log`、`lead-checks.log`、`analyst-select-star.json`）。
+
+**边界**：`MASK_SHOW_FIRST_4` 保留前 4 个字符（本数据 `alic`/`bob@`/`caro`），仍不是强保密；lead 直接 `WHERE email = 'alice@example.com'`、`LIKE 'alice%'`、`substr(email,1,5)='alice'` 与已知 MD5 的 JOIN 均返回 0 行。其他 mask 类型/列/表/行过滤未验证；本次改动尚未提交 Git。
 
 ## 附：主要依据
 

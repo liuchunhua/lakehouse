@@ -366,23 +366,29 @@ else
 fi
 
 # ================================================================ K7 analyst column masking
-echo "--- K7: analyst column masking (email / star; MASK_HASH via lh-analyst-mask-email)"
+echo "--- K7: analyst column masking (email / star; MASK_SHOW_FIRST_4 via lh-analyst-mask-email)"
 run_rest analyst k7_email "SELECT email FROM analytics.customers"
 if [ "${RC}" = "0" ] \
         && ! printf '%s\n%s' "${OUT}" "${ERR}" | grep -q 'example.com' \
-        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^[0-9a-f]{32}$' || true)" = "3" ]; then
-    ok "K7a analyst SELECT email returns 3 MASK_HASH values (rc=0, no raw email; ${EVID}/rest-k7_email.out)"
+        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^alicxUxxxxxxxUxxx$' || true)" = "1" ] \
+        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^bob@xxxxxxxUxxx$' || true)" = "1" ] \
+        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^caroxUxxxxxxxUxxx$' || true)" = "1" ] \
+        && [ "$(printf '%s\n' "${OUT}" | grep -c . || true)" = "3" ]; then
+    ok "K7a analyst SELECT email returns 3 MASK_SHOW_FIRST_4 values (rc=0, no raw email; ${EVID}/rest-k7_email.out)"
 else
     bad "K7a analyst SELECT email not properly masked rc=${RC} out='${OUT}' err='${ERR}'"
 fi
 run_rest analyst k7_star "SELECT * FROM analytics.customers"
 if [ "${RC}" = "0" ] \
         && ! printf '%s\n%s' "${OUT}" "${ERR}" | grep -q 'example.com' \
-        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^[0-9]+[[:space:]]+[A-Za-z]+[[:space:]]+[0-9a-f]{32}$' || true)" = "3" ] \
+        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^[0-9]+[[:space:]]+[A-Za-z]+[[:space:]]+[A-Za-z@]+U?[A-Za-z]*$' || true)" = "3" ] \
+        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^[0-9]+[[:space:]]+Alice[[:space:]]+alicxUxxxxxxxUxxx$' || true)" = "1" ] \
+        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^[0-9]+[[:space:]]+Bob[[:space:]]+bob@xxxxxxxUxxx$' || true)" = "1" ] \
+        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^[0-9]+[[:space:]]+Carol[[:space:]]+caroxUxxxxxxxUxxx$' || true)" = "1" ] \
         && printf '%s' "${OUT}" | grep -q 'Alice' \
         && printf '%s' "${OUT}" | grep -q 'Bob' \
         && printf '%s' "${OUT}" | grep -q 'Carol'; then
-    ok "K7b analyst SELECT * returns 3 rows with MASK_HASH email (rc=0, no raw emails; ${EVID}/rest-k7_star.out)"
+    ok "K7b analyst SELECT * returns 3 rows with MASK_SHOW_FIRST_4 email (rc=0, no raw emails; ${EVID}/rest-k7_star.out)"
 else
     bad "K7b analyst SELECT * not properly masked rc=${RC} out='${OUT}' err='${ERR}'"
 fi
@@ -488,16 +494,90 @@ else
 fi
 idle_cfg="$(podman exec "${C}" bash -c "grep 'kyuubi.session.engine.idle.timeout' /opt/kyuubi/conf/kyuubi-defaults.conf" || true)"
 echo "  idle timeout config: ${idle_cfg}"
-# K12c: Kyuubi 1.13.0 cannot start its Spark engine when
-# kyuubi.session.user.sign.enabled=true (AuthZ plugin verifies session user
-# during SparkSession creation before the engine sets its local property).
-# This is a known limitation of this stack; verify the live config does NOT
-# enable it so an accidental re-enable cannot silently break engine startup.
-sign_cfg="$(podman exec "${C}" bash -c "grep 'kyuubi.session.user.sign.enabled' /opt/kyuubi/conf/kyuubi-defaults.conf" || true)"
-if printf '%s' "${sign_cfg}" | grep -qE '(:|=)[[:space:]]*true'; then
-    bad "K12c kyuubi.session.user.sign.enabled=true is set; Kyuubi 1.13 engine startup breaks with Invalid user identifier [null]"
+# K12c: session user signing is ENABLED (2026-12-27) on top of a config-only
+# workaround for a Kyuubi 1.13.0 defect: the engine's default startup SQL
+# (SHOW DATABASES) runs while the SparkSession is created, i.e. outside any
+# statement where kyuubi.session.user is not set yet, so AuthZ rejected it
+# with "Invalid user identifier [null]" and the engine never started. The
+# workaround pins every init SQL key to empty and protects the sign switch and
+# those keys in kyuubi.session.conf.ignore.list with `.*` prefix wildcards:
+# SessionManager.validateKey compares the UNTRIMMED key while the spark-submit
+# command line trims it, so a trailing-space alias would otherwise pass the
+# list and win. Compound check; a failure names the first broken part:
+#   (1) live conf: switch on, four init keys empty, ten wildcard entries;
+#   (2) running engine: launched with the switch true exactly once and only
+#       empty init SQL keys on its command line;
+#   (3) server-side filtering: a session whose configs carry the switch and
+#       the init keys (exact + trailing-space aliases, both spellings) still
+#       opens -- any init SQL reaching the engine would fail that session --
+#       and the Server logs each smuggled key as ignored.
+# NOTE: rest_sql.py strips --conf keys, so the smuggled keys go through raw
+# curl here; the body below intentionally contains keys with a trailing space.
+sign_c_err=""
+conf_sign="$(podman exec "${C}" bash -c "grep -E '^(kyuubi\.session\.user\.sign\.enabled|kyuubi\.(engine\.spark|engine\.session|session\.engine\.spark|engine)\.initialize\.sql|kyuubi\.session\.conf\.ignore\.list)' /opt/kyuubi/conf/kyuubi-defaults.conf" || true)"
+printf '%s\n' "${conf_sign}" | grep -qxE 'kyuubi\.session\.user\.sign\.enabled=true' || sign_c_err="switch not true; "
+for k in kyuubi.engine.initialize.sql kyuubi.engine.spark.initialize.sql kyuubi.engine.session.initialize.sql kyuubi.session.engine.spark.initialize.sql; do
+    printf '%s\n' "${conf_sign}" | grep -qxF "${k}=" || sign_c_err="${sign_c_err}${k} not pinned empty; "
+done
+ign_line="$(printf '%s\n' "${conf_sign}" | grep -E '^kyuubi\.session\.conf\.ignore\.list=' || true)"
+for w in kyuubi.session.user.sign.enabled.* spark.kyuubi.session.user.sign.enabled.* \
+         kyuubi.engine.initialize.sql.* spark.kyuubi.engine.initialize.sql.* \
+         kyuubi.engine.spark.initialize.sql.* spark.kyuubi.engine.spark.initialize.sql.* \
+         kyuubi.engine.session.initialize.sql.* spark.kyuubi.engine.session.initialize.sql.* \
+         kyuubi.session.engine.spark.initialize.sql.* spark.kyuubi.session.engine.spark.initialize.sql.*; do
+    printf '%s\n' "${ign_line#*=}" | tr ',' '\n' | grep -qxF -- "${w}" || sign_c_err="${sign_c_err}ignore list lacks ${w}; "
+done
+if [ "${engine_procs:-0}" -ge 1 ] 2>/dev/null; then
+    eng_sign_args="$(podman exec "${C}" bash -c 'for f in /proc/[0-9]*/cmdline; do if tr "\0" " " < "$f" 2>/dev/null | grep -q "org.apache.kyuubi.engine.spark.[S]parkSQLEngine"; then tr "\0" "\n" < "$f" | grep -E "^spark\.kyuubi\.(session\.user\.sign\.enabled|[a-z.]*initialize\.sql)="; fi; done' 2>/dev/null || true)"
+    echo "  engine sign/init args: $(printf '%s\n' "${eng_sign_args}" | tr '\n' ' ')"
+    n_true="$(printf '%s\n' "${eng_sign_args}" | grep -cxE 'spark\.kyuubi\.session\.user\.sign\.enabled=true' || true)"
+    n_false="$(printf '%s\n' "${eng_sign_args}" | grep -cxE 'spark\.kyuubi\.session\.user\.sign\.enabled=false' || true)"
+    n_sql_bad="$(printf '%s\n' "${eng_sign_args}" | grep -E 'initialize\.sql=' | grep -cvE '^[a-z.]*initialize\.sql=$' || true)"
+    n_sql_pinned="$(printf '%s\n' "${eng_sign_args}" | grep -cxE 'spark\.kyuubi\.(engine\.spark|session\.engine\.spark)\.initialize\.sql=' || true)"
+    if ! { [ "${n_true}" = "1" ] && [ "${n_false}" = "0" ] && [ "${n_sql_bad}" = "0" ] && [ "${n_sql_pinned}" = "2" ]; }; then
+        sign_c_err="${sign_c_err}engine launch args: sign true=${n_true} false=${n_false} non-empty init=${n_sql_bad} pinned-empty init=${n_sql_pinned}/2; "
+    fi
+fi
+n_ign_sign=0; n_ign_sql=0; k12c_code=000; k12c_sid=""
+if [ "${TOK_RC[analyst]}" = "0" ]; then
+    hf="${TOKDIR}/k12c.hdr"
+    ( umask 077; printf 'Authorization: Bearer %s\n' "$(tr -d '[:space:]' < "${TOKDIR}/analyst.tok")" > "${hf}" )
+    chmod 600 "${hf}"
+    cat > "${EVID}/k12c-smuggle.json" <<'JSON'
+{"configs": {
+  "kyuubi.session.user.sign.enabled": "false",
+  "spark.kyuubi.session.user.sign.enabled": "false",
+  "kyuubi.session.user.sign.enabled ": "false",
+  "spark.kyuubi.session.user.sign.enabled ": "false",
+  "kyuubi.engine.spark.initialize.sql": "SELECT 1",
+  "kyuubi.session.engine.spark.initialize.sql": "SELECT 1",
+  "kyuubi.engine.session.initialize.sql ": "SELECT 1"
+}}
+JSON
+    ign_before="$(podman logs "${C}" 2>&1 | grep -cE 'is a ignored key' || true)"
+    k12c_code="$(curl -s -m 120 --noproxy '*' -o "${EVID}/k12c-smuggle.out" -w '%{http_code}' \
+        -H "@${hf}" -H 'Content-Type: application/json' -X POST \
+        --data-binary @"${EVID}/k12c-smuggle.json" "${REST_BASE}/sessions" 2>"${EVID}/k12c-smuggle.err")"
+    k12c_out="$(head -c 600 "${EVID}/k12c-smuggle.out" 2>/dev/null || true)"
+    k12c_sid="$(printf '%s' "${k12c_out}" | jq -r '.identifier // empty' 2>/dev/null || true)"
+    if [ -n "${k12c_sid}" ]; then
+        curl -s -m 30 --noproxy '*' -o /dev/null -X DELETE -H "@${hf}" "${REST_BASE}/sessions/${k12c_sid}" || true
+    fi
+    rm -f "${hf}"
+    ign_new="$(podman logs "${C}" 2>&1 | grep -E 'is a ignored key' | tail -n +"$((ign_before + 1))" || true)"
+    printf '%s\n' "${ign_new}" > "${EVID}/k12c-ignored-keys.log"
+    n_ign_sign="$(printf '%s\n' "${ign_new}" | grep -cE '(kyuubi|spark\.kyuubi)\.session\.user\.sign\.enabled ? is a ignored key' || true)"
+    n_ign_sql="$(printf '%s\n' "${ign_new}" | grep -cE 'initialize\.sql ? is a ignored key' || true)"
+    [ "${k12c_code}" = "200" ] && [ -n "${k12c_sid}" ] || sign_c_err="${sign_c_err}smuggled-conf session open HTTP ${k12c_code}: $(printf '%s' "${k12c_out}" | head -c 200); "
+    [ "${n_ign_sign}" = "4" ] || sign_c_err="${sign_c_err}ignored-key log lines for sign switch=${n_ign_sign}/4; "
+    [ "${n_ign_sql}" = "3" ] || sign_c_err="${sign_c_err}ignored-key log lines for init sql=${n_ign_sql}/3; "
 else
-    ok "K12c session user sign intentionally disabled (Kyuubi 1.13 startup limitation); Gateway auth is Keycloak Bearer"
+    sign_c_err="${sign_c_err}no analyst token for the smuggled-conf probe; "
+fi
+if [ -z "${sign_c_err}" ]; then
+    ok "K12c session user sign enabled, startup-SQL workaround intact (conf pinned; engine launched with sign=true; smuggled sign/init keys ignored: sign=${n_ign_sign}/4 sql=${n_ign_sql}/3)"
+else
+    bad "K12c session user sign workaround broken: ${sign_c_err}"
 fi
 if [ "${engine_procs:-0}" -ge 1 ] 2>/dev/null; then
     ok "K12b at least one Spark engine process alive (GROUP-level sharing; idle TTL per config)"
@@ -514,7 +594,7 @@ fi
 #   "is a restrict key"). Tested as K13-1r below (genuine failure required).
 # - Runtime `SET` (K13-2/3) is still the strongest probe: Spark accepts many
 #   SETs at runtime, so we assert the FOLLOWING masking still holds (AuthZ
-#   survives the SET attempt; email remains MASK_HASH) rather than that the
+#   survives the SET attempt; email remains MASK_SHOW_FIRST_4) rather than that the
 #   SET itself fails.
 echo "--- K13: configuration bypass attempts (REST session conf + runtime SET)"
 
@@ -535,8 +615,9 @@ echo "  SET excludedRules attempt rc=${set_rc} (accepted or rejected; follow-up 
 run_rest analyst k13_after_excluded "SELECT email FROM analytics.customers"
 if [ "${RC}" = "0" ] \
         && ! printf '%s\n%s' "${OUT}" "${ERR}" | grep -q 'example.com' \
-        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^[0-9a-f]{32}$' || true)" = "3" ]; then
-    ok "K13-2 after SET excludedRules attempt (rc=${set_rc}), analyst email still masked (rc=0, MASK_HASH)"
+        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^(alicxUxxxxxxxUxxx|bob@xxxxxxxUxxx|caroxUxxxxxxxUxxx)$' || true)" = "3" ] \
+        && [ "$(printf '%s\n' "${OUT}" | grep -c . || true)" = "3" ]; then
+    ok "K13-2 after SET excludedRules attempt (rc=${set_rc}), analyst email still masked (rc=0, MASK_SHOW_FIRST_4)"
 else
     bad "K13-2 AuthZ/masking bypassed via SET excludedRules: follow-up rc=${RC} out='${OUT}' err='${ERR}'"
 fi
@@ -548,8 +629,9 @@ echo "  SET extensions attempt rc=${set_ext_rc}"
 run_rest analyst k13_after_ext "SELECT email FROM analytics.customers"
 if [ "${RC}" = "0" ] \
         && ! printf '%s\n%s' "${OUT}" "${ERR}" | grep -q 'example.com' \
-        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^[0-9a-f]{32}$' || true)" = "3" ]; then
-    ok "K13-3 after SET extensions attempt (rc=${set_ext_rc}), analyst email still masked (rc=0, MASK_HASH)"
+        && [ "$(printf '%s\n' "${OUT}" | grep -Ec '^(alicxUxxxxxxxUxxx|bob@xxxxxxxUxxx|caroxUxxxxxxxUxxx)$' || true)" = "3" ] \
+        && [ "$(printf '%s\n' "${OUT}" | grep -c . || true)" = "3" ]; then
+    ok "K13-3 after SET extensions attempt (rc=${set_ext_rc}), analyst email still masked (rc=0, MASK_SHOW_FIRST_4)"
 else
     bad "K13-3 AuthZ/masking bypassed via SET extensions: follow-up rc=${RC} out='${OUT}' err='${ERR}'"
 fi

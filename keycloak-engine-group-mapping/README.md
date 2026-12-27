@@ -184,8 +184,9 @@ POST /admin/realms/lakehouse/users/{svc-id}/role-mappings/clients/{realm-managem
 - **Keycloak 组 ≠ Ranger 权限**。本模块只影响 Engine 共享分组；Ranger 策略仍按用户名授予，
   不会因组映射而变化。
 - session user 仍来自 Keycloak Bearer token 的 `preferred_username`，与本映射无关；
-  `kyuubi.session.user.sign.enabled` 的既有问题（AuthZ 1.13 `Invalid user identifier [null]`）
-  不由本模块解决。
+  `kyuubi.session.user.sign.enabled` 曾因 Kyuubi 1.13 的引擎启动缺陷（AuthZ `Invalid user identifier [null]`）
+  被关闭，该问题已于 2026-12-27 以纯配置 workaround（init SQL 钉空 + ignore list 通配）在 `kyuubi-defaults.conf`
+  中解决并启用，同样与本模块无关（见 AGENTS.md 第 4 节）。
 - Keycloak 模式假设 Admin REST 可达且服务账号已授 `view-users`/`query-groups`；当前 realm 无组、
   `kyuubi-automation` 无该角色，故当前只能跑 static 模式（这是设计内状态）。
 - token 失效（服务端撤销）后最长一个 TTL 窗口内可能收到 401→按失败回退 `[user]`；已做 401/403

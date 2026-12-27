@@ -22,7 +22,7 @@ Subcommands:
   setup   Idempotently ensure the hive-type service `lakehouse_spark` and the
           five `lh-*` policies exist (create if missing, update if present).
           `lh-analyst-mask-email` is a Masking policy (policyType=1) that
-          masks the analyst email column with MASK_HASH; the retired
+          masks the analyst email column with MASK_SHOW_FIRST_4; the retired
           `lh-analyst-deny-email` policy is removed if it still exists.
           Non-`lh-*` policies are not updated except for tightening public
           allow items in known Admin auto-generated defaults (see below);
@@ -173,7 +173,7 @@ POLICIES = [
     },
     {
         "name": "lh-analyst-mask-email",
-        "description": "Lakehouse analyst email column masked with MD5 (MASK_HASH)",
+        "description": "Lakehouse analyst email column masked with MASK_SHOW_FIRST_4",
         "policy_type": 1,
         "resources": {
             "database": _res(["analytics"]),
@@ -183,7 +183,7 @@ POLICIES = [
         "items": [],
         "deny_items": [],
         "data_mask_items": [
-            _mask_item(["analyst"], _accesses(["select"]), "MASK_HASH", delegate_admin=False)
+            _mask_item(["analyst"], _accesses(["select"]), "MASK_SHOW_FIRST_4", delegate_admin=False)
         ],
     },
 ]
@@ -714,7 +714,7 @@ def check_static(verdict):
 
 # Decision cases from plan section 9.2. Required: P1, P3-P9. Optional: P2.
 # P5 is now ALLOW because the analyst email column is masked, not denied; the
-# separate masking check below asserts the MASK_HASH dataMask on the column
+# separate masking check below asserts the MASK_SHOW_FIRST_4 dataMask on the column
 # sub-resource (the same shape Kyuubi uses).
 # Each case: (id, caller_header_or_None, body_user, resource_rrn, permission,
 #             expected_kind, expected_value)
@@ -743,7 +743,7 @@ def run_decision_case(case):
 
 
 def run_mask_case():
-    """Verify the analyst email column gets ALLOW + MASK_HASH via a column
+    """Verify the analyst email column gets ALLOW + MASK_SHOW_FIRST_4 via a column
     sub-resource lookup (the request shape Kyuubi's AuthZ plugin uses)."""
     status, parsed = pdp_authorize(
         PDP_CALLER, "analyst", "table:analytics/customers", "select", ["column:email"])
@@ -755,9 +755,9 @@ def run_mask_case():
     mask_type = data_mask.get("maskType")
     sub_decision = (sub.get("access") or {}).get("decision")
     ok = (status == 200 and decision == "ALLOW" and sub_decision == "ALLOW"
-          and mask_type == "MASK_HASH")
+          and mask_type == "MASK_SHOW_FIRST_4")
     detail = ("http=%s decision=%r subDecision=%r maskType=%r "
-              "(expected ALLOW/ALLOW/MASK_HASH)" % (status, decision, sub_decision, mask_type))
+              "(expected ALLOW/ALLOW/MASK_SHOW_FIRST_4)" % (status, decision, sub_decision, mask_type))
     return ok, detail
 
 
