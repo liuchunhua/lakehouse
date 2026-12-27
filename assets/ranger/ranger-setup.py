@@ -21,6 +21,9 @@ Standard library only (runs inside the localhost/ranger-pdp:2.9.0 image's
 Subcommands:
   setup   Idempotently ensure the hive-type service `lakehouse_spark` and the
           five `lh-*` policies exist (create if missing, update if present).
+          `lh-analyst-mask-email` is a Masking policy (policyType=1) that
+          masks the analyst email column with MASK_HASH; the retired
+          `lh-analyst-deny-email` policy is removed if it still exists.
           Non-`lh-*` policies are not updated except for tightening public
           allow items in known Admin auto-generated defaults (see below);
           demo services are never modified or removed.
@@ -49,8 +52,8 @@ Subcommands:
   verify  Read-only checks: Admin API reachable, service exists with type
           hive, the five policies exist, PDP health endpoints, and PDP
           authorization decisions (plan section 9.2: P1, P3-P9 required,
-          P2 optional). Does not check Solr or audit. Exits non-zero if any
-          required check fails.
+          P2 optional) plus the analyst email data mask. Does not check
+          Solr or audit. Exits non-zero if any required check fails.
 
 Environment:
   RANGER_ADMIN_URL        (default http://ranger-admin:6080)
@@ -112,9 +115,20 @@ def _item(users, accesses, delegate_admin=False):
     }
 
 
-# The five managed policies (plan section 6.4). `deny_items` populate
-# denyPolicyItems; a deny item's access entries use isAllowed=true to mark the
-# access type being denied (Ranger checks deny items before allow items).
+def _mask_item(users, accesses, data_mask_type, value_expr=None, delegate_admin=False):
+    item = _item(users, accesses, delegate_admin)
+    info = {"dataMaskType": data_mask_type}
+    if value_expr is not None:
+        info["valueExpr"] = value_expr
+    item["dataMaskInfo"] = info
+    return item
+
+
+# The five managed policies (plan section 6.4). Four are Access policies
+# (policyType=0). `lh-analyst-mask-email` is a Masking policy (policyType=1):
+# its `data_mask_items` populate `dataMaskPolicyItems`, while `items` and
+# `deny_items` are empty. The old explicit email deny was retired because
+# Ranger lets an explicit deny override a data mask.
 POLICIES = [
     {
         "name": "lh-admin-data",
@@ -158,17 +172,26 @@ POLICIES = [
         "deny_items": [],
     },
     {
-        "name": "lh-analyst-deny-email",
-        "description": "Lakehouse analyst explicit deny of the email column overriding lh-analyst-select",
+        "name": "lh-analyst-mask-email",
+        "description": "Lakehouse analyst email column masked with MD5 (MASK_HASH)",
+        "policy_type": 1,
         "resources": {
             "database": _res(["analytics"]),
-            "table": _res(["*"]),
+            "table": _res(["customers"]),
             "column": _res(["email"]),
         },
         "items": [],
-        "deny_items": [_item(["analyst"], _accesses(["select"], is_allowed=True), delegate_admin=False)],
+        "deny_items": [],
+        "data_mask_items": [
+            _mask_item(["analyst"], _accesses(["select"]), "MASK_HASH", delegate_admin=False)
+        ],
     },
 ]
+
+# Replaced by lh-analyst-mask-email on 2026-12-27. Retire the old managed
+# deny policy if an existing environment still has it, otherwise the explicit
+# deny would override the new mask.
+RETIRED_POLICIES = ["lh-analyst-deny-email"]
 
 
 class ApiError(Exception):
@@ -290,7 +313,7 @@ def policy_body(spec, existing_id=None):
     body = {
         "service": SERVICE_NAME,
         "name": spec["name"],
-        "policyType": 0,
+        "policyType": spec.get("policy_type", 0),
         "policyPriority": 0,
         "description": spec["description"],
         "isAuditEnabled": True,
@@ -299,7 +322,7 @@ def policy_body(spec, existing_id=None):
         "denyPolicyItems": spec["deny_items"],
         "allowExceptions": [],
         "denyExceptions": [],
-        "dataMaskPolicyItems": [],
+        "dataMaskPolicyItems": spec.get("data_mask_items", []),
         "rowFilterPolicyItems": [],
         "conditions": [],
         "options": {},
@@ -560,6 +583,24 @@ def do_setup():
         else:
             created += 1
 
+    retired = 0
+    for name in RETIRED_POLICIES:
+        status, parsed, _text = admin_get(
+            "/service/public/v2/api/service/%s/policy/%s" % (SERVICE_NAME, name))
+        if status == 404:
+            continue
+        if status != 200 or not isinstance(parsed, dict) or parsed.get("id") is None:
+            _log("ERROR: unexpected status %s while checking retired policy %s"
+                 % (status, name))
+            return 1
+        d_status, _d_parsed, d_text = delete_policy(parsed.get("id"))
+        if d_status not in (200, 204):
+            _log("ERROR: failed to delete retired policy %s (id=%s): %s"
+                 % (name, parsed.get("id"), (d_text or "")[:200]))
+            return 1
+        _log("retired obsolete policy %s (id=%s)" % (name, parsed.get("id")))
+        retired += 1
+
     if not harden_auto_default_public_items():
         return 1
 
@@ -569,8 +610,8 @@ def do_setup():
     total = len(parsed) if isinstance(parsed, list) else -1
     lh_count = sum(1 for p in (parsed if isinstance(parsed, list) else [])
                    if isinstance(p, dict) and str(p.get("name", "")).startswith("lh-"))
-    _log("setup done: created=%d updated=%d; service now has %d policies (%d lh-* managed)"
-         % (created, updated, total, lh_count))
+    _log("setup done: created=%d updated=%d retired=%d; service now has %d policies "
+         "(%d lh-* managed)" % (created, updated, retired, total, lh_count))
     return 0
 
 
@@ -581,17 +622,22 @@ def pdp_health(path):
     return status
 
 
-def pdp_authorize(caller_header, user_name, resource_rrn, permission):
-    """POST one decision request. Returns (status, decision_or_None).
+def pdp_authorize(caller_header, user_name, resource_rrn, permission,
+                  sub_resources=None):
+    """POST one decision request. Returns (status, parsed_response_or_None).
 
     caller_header: value for X-Forwarded-User, or None to send no header.
-    decision: the response 'decision' field when HTTP 2xx, else None.
+    sub_resources: optional list of child resource names for mask/row-filter
+    lookups (Kyuubi asks for columns as sub-resources of their table).
     """
+    resource = {"name": resource_rrn}
+    if sub_resources:
+        resource["subResources"] = list(sub_resources)
     body = {
         "requestId": "verify-%s" % resource_rrn.replace(":", "-").replace("/", "-"),
         "user": {"name": user_name, "groups": []},
         "access": {
-            "resource": {"name": resource_rrn},
+            "resource": resource,
             "permissions": [permission],
         },
         "context": {"serviceName": SERVICE_NAME},
@@ -601,10 +647,10 @@ def pdp_authorize(caller_header, user_name, resource_rrn, permission):
         headers["X-Forwarded-User"] = caller_header
     status, parsed, _text = http_call("POST", PDP_URL + "/authz/v1/authorize",
                                       body=body, headers=headers, timeout=15)
-    decision = None
+    result = None
     if 200 <= status < 300 and isinstance(parsed, dict):
-        decision = parsed.get("decision")
-    return status, decision
+        result = parsed
+    return status, result
 
 
 class Verdict(object):
@@ -643,6 +689,9 @@ def check_static(verdict):
     for spec in POLICIES:
         verdict.record("policy-%s" % spec["name"], spec["name"] in names,
                        "present=%s" % (spec["name"] in names))
+    for name in RETIRED_POLICIES:
+        verdict.record("policy-retired-%s" % name, name not in names,
+                       "present=%s" % (name in names))
     # No public allow item may remain in a known Admin default policy: `_any`
     # (Kyuubi USE/SHOW) would otherwise be allowed for every user.
     public_defaults = []
@@ -664,6 +713,9 @@ def check_static(verdict):
 
 
 # Decision cases from plan section 9.2. Required: P1, P3-P9. Optional: P2.
+# P5 is now ALLOW because the analyst email column is masked, not denied; the
+# separate masking check below asserts the MASK_HASH dataMask on the column
+# sub-resource (the same shape Kyuubi uses).
 # Each case: (id, caller_header_or_None, body_user, resource_rrn, permission,
 #             expected_kind, expected_value)
 # expected_kind is one of "decision" (assert response decision field) or
@@ -673,7 +725,7 @@ DECISION_CASES = [
     ("P2", PDP_CALLER, "admin", "database:analytics", "create", "decision", "ALLOW"),
     ("P3", PDP_CALLER, "analyst", "table:analytics/customers", "select", "decision", "ALLOW"),
     ("P4", PDP_CALLER, "analyst", "column:analytics/customers/id", "select", "decision", "ALLOW"),
-    ("P5", PDP_CALLER, "analyst", "column:analytics/customers/email", "select", "decision", "DENY"),
+    ("P5", PDP_CALLER, "analyst", "column:analytics/customers/email", "select", "decision", "ALLOW"),
     ("P6", PDP_CALLER, "analyst", "table:finance/accounts", "select", "decision", "DENY"),
     ("P7", PDP_CALLER, "analyst", "table:analytics/customers", "update", "decision", "DENY"),
     ("P8", None, "analyst", "column:analytics/customers/id", "select", "http", 401),
@@ -683,16 +735,36 @@ DECISION_CASES = [
 
 def run_decision_case(case):
     cid, caller, user, rrn, perm, kind, expected = case
-    status, decision = pdp_authorize(caller, user, rrn, perm)
+    status, parsed = pdp_authorize(caller, user, rrn, perm)
     if kind == "http":
         return status == expected, "HTTP %s (expected %s)" % (status, expected)
+    decision = parsed.get("decision") if isinstance(parsed, dict) else None
     return decision == expected, "decision=%r http=%s (expected %s)" % (decision, status, expected)
+
+
+def run_mask_case():
+    """Verify the analyst email column gets ALLOW + MASK_HASH via a column
+    sub-resource lookup (the request shape Kyuubi's AuthZ plugin uses)."""
+    status, parsed = pdp_authorize(
+        PDP_CALLER, "analyst", "table:analytics/customers", "select", ["column:email"])
+    decision = parsed.get("decision") if isinstance(parsed, dict) else None
+    permissions = (parsed.get("permissions") or {}) if isinstance(parsed, dict) else {}
+    select_perm = permissions.get("select") or {}
+    sub = (select_perm.get("subResources") or {}).get("column:email") or {}
+    data_mask = sub.get("dataMask") or {}
+    mask_type = data_mask.get("maskType")
+    sub_decision = (sub.get("access") or {}).get("decision")
+    ok = (status == 200 and decision == "ALLOW" and sub_decision == "ALLOW"
+          and mask_type == "MASK_HASH")
+    detail = ("http=%s decision=%r subDecision=%r maskType=%r "
+              "(expected ALLOW/ALLOW/MASK_HASH)" % (status, decision, sub_decision, mask_type))
+    return ok, detail
 
 
 def check_decisions(verdict, max_rounds=12, sleep_s=5):
     """Run all decision cases; retry until all required ones match (the PDP may
     still be downloading policies right after startup). P2 is optional and its
-    result never affects the exit code."""
+    result never affects the exit code. The email mask check is required."""
     for attempt in range(1, max_rounds + 1):
         all_required_ok = True
         results = []
@@ -701,10 +773,14 @@ def check_decisions(verdict, max_rounds=12, sleep_s=5):
             results.append((case, ok, detail))
             if not ok and case[0] != "P2":
                 all_required_ok = False
+        mask_ok, mask_detail = run_mask_case()
+        if not mask_ok:
+            all_required_ok = False
         if all_required_ok:
             for case, ok, detail in results:
                 verdict.record("decision-%s" % case[0], ok, detail,
                                required=(case[0] != "P2"))
+            verdict.record("masking-analyst-email", mask_ok, mask_detail)
             return True
         if attempt < max_rounds:
             _log("decision cases not settled yet (attempt %d/%d); retrying in %ds "
@@ -713,6 +789,7 @@ def check_decisions(verdict, max_rounds=12, sleep_s=5):
     # Final round: record whatever we observed.
     for case, ok, detail in results:
         verdict.record("decision-%s" % case[0], ok, detail, required=(case[0] != "P2"))
+    verdict.record("masking-analyst-email", mask_ok, mask_detail)
     return False
 
 

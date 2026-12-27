@@ -2,7 +2,7 @@
 
 > 状态：历史草案（部分内容已过时，见下方说明） | 日期：2026-12-26
 >
-> ⚠️ **2026-12-26 更新（修订版）**：Ranger 2.9.0 的实际部署以 [ranger-deploy-plan.md](./ranger-deploy-plan.md) 为准：**复用现有 PostgreSQL（新建 `ranger` 库与 `rangeradmin` 角色）**，**不部署 `ranger-db` / Solr**，PDP 授权审计关闭；Ranger 中创建 **Hive（Hadoop SQL）类型**服务 `lakehouse_spark` 与初始策略。Kyuubi 1.13 + Spark 3.5.10 的实际接入以 [kyuubi-spark-deploy-plan.md](./kyuubi-spark-deploy-plan.md) 为准（Spark 3.5.10 Java 17 基础镜像 + Kyuubi 1.13 发行包、Ranger PDP 远程授权、Kyuubi `authentication=NONE` 仅本机开发；Kyuubi 接入阶段还收紧了 Admin 默认策略的 public `_any` 项）。本文中“Kyuubi 1.13 内置 Spark / Java 21”“Ranger 服务类型为 spark”“`audit_store=none` 不被支持”“独立 ranger-db/Solr”等说法已过时，请勿照此实施。
+> ⚠️ **2026-12-26 更新（修订版）**：Ranger 2.9.0 的实际部署以 [ranger-deploy-plan.md](./ranger-deploy-plan.md) 为准：**复用现有 PostgreSQL（新建 `ranger` 库与 `rangeradmin` 角色）**，**不部署 `ranger-db` / Solr**，PDP 授权审计关闭；Ranger 中创建 **Hive（Hadoop SQL）类型**服务 `lakehouse_spark` 与初始策略。Kyuubi 1.13 + Spark 3.5.10 的实际接入以 [kyuubi-spark-deploy-plan.md](./kyuubi-spark-deploy-plan.md) 为准（Spark 3.5.10 Java 17 基础镜像 + Kyuubi 1.13 发行包、Ranger PDP 远程授权；Kyuubi 接入阶段还收紧了 Admin 默认策略的 public `_any` 项）。**后续改造（2026-12-26，Keycloak + REST-only）**：Kyuubi 已改为 REST-only（10099）+ Keycloak Bearer，Thrift 10009/beeline 退役，原 `authentication=NONE` 仅本机开发的描述成为历史；当前认证与运行方式以 [keycloak-kyuubi-rest-plan.md](./keycloak-kyuubi-rest-plan.md) 和 `AGENTS.md` 为准。本文中“Kyuubi 1.13 内置 Spark / Java 21”“Ranger 服务类型为 spark”“`audit_store=none` 不被支持”“独立 ranger-db/Solr”等说法已过时，请勿照此实施。
 
 ## 1. 现状基线
 

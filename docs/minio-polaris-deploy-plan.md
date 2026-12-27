@@ -2,6 +2,8 @@
 
 > 状态：已执行并通过验收（2026-12-26）｜ 范围：新栈基础层（MinIO、PostgreSQL、Polaris 1.10.0）
 >
+> **2026-12-27 补充**：主机重启后基础层按 `bash kyuubi/up.sh` 幂等恢复，rc=0（MinIO bucket、`polaris_schema`、realm `POLARIS`、catalog `lakehouse_catalog` 与 `analytics/`、`finance/` 数据均完好）。本文引用的 `/tmp/...` 证据已随主机关机丢失，证据根目录现为 `/mnt/STORE/lakehouse-evidence/`。另记：所有 Spark 引擎共用 Polaris `root` principal 与 MinIO root 静态凭据访问数据，Polaris 在本栈中**只做元数据目录、不做权限判定**，权限完全由 Spark 内的 Ranger AuthZ 执行——生产化需改为 per-user principal 或 vended credentials。
+>
 > 本方案只部署并验证对象存储与元数据目录服务；Kyuubi、Spark、Ranger 仍留待后续阶段。旧的根目录 `docker-compose.yml`、`minio/`、`polaris/`、`postgres/` 等原型文件与数据卷保持不动。
 
 ## 1. 目标

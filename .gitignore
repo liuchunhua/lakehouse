@@ -1,1 +1,5 @@
 jars/*
+keycloak/.secrets.env
+keycloak/.keycloak.env
+__pycache__/
+*.pyc

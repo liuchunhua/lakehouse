@@ -1,5 +1,7 @@
 -- Seed data for the Kyuubi + Spark + Iceberg layer (docs/kyuubi-spark-deploy-plan.md section 7.1).
--- Executed by `admin` through Kyuubi (kyuubi-beeline -f /opt/kyuubi/seed.sql).
+-- Executed by `admin` over the REST API via kyuubi-server/rest_sql.py
+-- (kyuubi-server/up.sh step 5; statements are split client-side and run
+-- sequentially on one Bearer-authenticated session). Beeline/JDBC removed.
 -- ONLY creates/overwrites the NEW analytics/finance objects below; never touches
 -- existing namespaces/tables in lakehouse_catalog. Idempotent: safe to re-run
 -- (CREATE ... IF NOT EXISTS + INSERT OVERWRITE with identical values).

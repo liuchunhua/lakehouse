@@ -1,5 +1,11 @@
 # Kyuubi 1.13.0 + Spark 3.5.10 接入方案（Ranger 2.9.0 + Polaris + Iceberg 1.12.0）
 
+> ⚠️ **当前状态注记（2026-12-26，Keycloak + REST-only 改造）**：本文档描述的 `authentication=NONE` + Thrift 10009/beeline 阶段**已被取代**。当前 Kyuubi 为 **REST-only（仅 `127.0.0.1:10099`；10009 已从 Compose 移除）+ Keycloak Bearer 认证**（`authentication=CUSTOM` + `com.lakehouse.kyuubi.auth.KeycloakBearerProvider`，Basic 不可用；`kyuubi.server.administrators=admin`；`kyuubi.session.user.sign.enabled` 因 Kyuubi 1.13 引擎启动缺陷刻意禁用）。新增 Keycloak 26.8.4 层（realm `lakehouse`，复用 PostgreSQL 独立 `keycloak` 库）。**当前架构、运行手册与验收以 [keycloak-kyuubi-rest-plan.md](./keycloak-kyuubi-rest-plan.md) 和根目录 `AGENTS.md` 为准**；本文中所有 NONE/Thrift/beeline/10009 的配置片段与第 12 节执行结果（verify 38 PASS 基线、lead 67 PASS 等）均为**该历史阶段的真实记录，保留不改写**，不要再照其操作。改造后当前基线：`bash kyuubi-server/up.sh` exit 0、`verify.sh` **PASS=49/FAIL=0**（2026-12-27 列脱敏后复跑：`/tmp/kyuubi-mask-verify/verify-mask.log`；2026-12-26 原基线：`/tmp/kyuubi-spark-deploy/verify.log`；Keycloak/Kyuubi 单容器重启后复跑仍 49 PASS）、lead 独立复核初始 27 项（`/tmp/kyuubi-auth-lead-verify/lead-checks2.log`）、重启后最终 28 项 PASS（`lead-checks-final.log`，含 `openSessionCount=0`）。
+>
+> **2026-12-27 更新（列脱敏）**：analyst 的 `analytics.customers.email` 已由显式 deny 改为 Masking 策略 `lh-analyst-mask-email`（`MASK_HASH`）；`SELECT *`/`SELECT email` 成功但 email 为 MD5，旧 `lh-analyst-deny-email` 已退役。策略总数仍 11（5 条 `lh-*`）；`ranger-setup.py`、`verify.sh` 与本文当前策略、K7 期望已同步。详见 [ranger-deploy-plan.md](./ranger-deploy-plan.md) 14.6。
+>
+> **2026-12-27 更新（引擎 GROUP 级共享 + 证据迁移）**：本文所有"每用户一个 Spark 引擎 / USER 级共享 / per-user work dir / 引擎按 token 主体启动"的描述**已被取代**。当前 `kyuubi.engine.share.level=GROUP`，所有用户经 `KeycloakEngineGroupMapping` 映射到组 `spark`，全栈只有 1 个共享引擎（`--proxy-user spark`，work dir `/opt/kyuubi/work/spark/`）；原因是 USER 级下第 4 个 principal 必 OOM（已三次受控复现）。`verify.sh` 基线由 49 变为 **50**（K12a/K12d 改为 GROUP 断言），lead 独立复核 **91 PASS**。另外：上文引用的 `/tmp/...` 证据已随当日主机关机**全部丢失**，证据根目录现为 `/mnt/STORE/lakehouse-evidence/`。当前事实以 [keycloak-kyuubi-rest-plan.md](./keycloak-kyuubi-rest-plan.md) 第 10.5 节与 `AGENTS.md` 为准。
+>
 > 状态：已执行并通过验收（2026-12-26）｜ 执行结果、偏差与遗留见第 12 节
 >
 > 范围：在现有 `lakehouse_kyuubi` Compose 项目与网络内新增 **1 个** Kyuubi Server 容器（内含按用户拉起的本地 Spark 引擎），通过 Kyuubi Spark AuthZ 插件接入已部署的 Ranger PDP 2.9.0，通过 Polaris REST / MinIO 读写 Iceberg 1.12.0 表。
@@ -51,7 +57,7 @@
 - `ranger-spark-security.xml` 必须放在 `$SPARK_CONF_DIR`（本方案固定为 `/opt/spark/conf`）或引擎工作目录；仅通过 `spark.jars` 提供配置不生效。Spark 启动命令实测为 `-cp /opt/spark/conf:/opt/spark/jars/*`，因此把 XML 挂载到 `/opt/spark/conf/` 最可靠。
 - Ranger 中服务 `lakehouse_spark` 已存在，类型 **`hive`**（Hadoop SQL），不在 `type=spark`；Kyuubi 插件内部 `SERVICE_TYPE="spark"` 仅决定配置前缀，实际服务类型由 PDP 的 `ranger.authz.service.lakehouse_spark.servicetype=hive` 映射。
 - PDP 已完成配置：header 认证（`X-Forwarded-User`）、允许调用方 `spark` 代会话用户请求、审计关闭（`ranger.authz.audit.is.enabled=false`）、策略轮询 5s。
-- 现有策略（服务下共 11 条）：5 条 `lh-*`（`lh-admin-data`、`lh-admin-udf`、`lh-admin-url`、`lh-analyst-select`、`lh-analyst-deny-email`）+ 6 条 Admin 自动默认策略。`analyst` 用户已被 Admin 自动创建（id=16）；`hive` 用户在 Admin 存在但无策略。
+- 现有策略（服务下共 11 条）：5 条 `lh-*`（`lh-admin-data`、`lh-admin-udf`、`lh-admin-url`、`lh-analyst-select`、`lh-analyst-mask-email`）+ 6 条 Admin 自动默认策略。`analyst` 用户已被 Admin 自动创建（id=16）；`hive` 用户在 Admin 存在但无策略。
 - **Admin 默认策略 public 缺口（本阶段发现并已收紧）**：默认策略 `all - database`、`default database tables columns`、`Information_schema database tables columns` 原含 `groups=["public"]` 允许项。由于 `_any` 命中任一 allow 即放行，任何用户对任意 `database` 的 `_any`（`USE`/`SHOW`）都会通过，导致 `SHOW DATABASES` 列出全部 namespace、`USE finance` 成功。lead 通过 PDP 直调定位后，由 `ranger-setup.py` 将这三条默认策略的 public allow 项改为 admin-only（保留策略/资源/其余项，不改 `lh-*`）；策略总数仍 11。加固后 analyst 对 `database:analytics` 的 `_any`=ALLOW、`database:finance`=DENY；hive 两者均 DENY。
 - **动作映射**：Ranger Hive 服务定义没有 `use` 访问类型；Kyuubi 插件把内部 `USE` 映射为 Ranger 的 `_any` 访问标记（`SparkRangerAdminPlugin.permissionOf`），用于 `SHOW`/`USE` 等元数据操作。`_any` 匹配资源上任意 allow 项（包括 `select` 策略和原 public 项）；`SHOW DATABASES` 由插件的 `FilteredShowNamespaceExec` 逐 namespace 发起 `_any` 并按结果过滤。public 项收紧后，analyst 仅看到 `analytics`；`USE finance`/`SHOW TABLES IN finance` 被拒；`USE analytics`/`SHOW TABLES` 正常。
 - 插件不支持策略中的 catalog 层级；`database` 资源来自表的 namespace（如 `analytics`），catalog 名不作为 Ranger 资源。当前单 catalog 可接受；未来多 catalog 同名 namespace 存在歧义。
@@ -190,6 +196,8 @@ ENTRYPOINT ["/opt/kyuubi/bin/kyuubi", "run"]
 
 ### 6.3 `assets/kyuubi/kyuubi-defaults.conf`
 
+> **当前状态注记**：以下片段是 NONE/Thrift 阶段的历史快照。**当前文件已改为 REST-only + Keycloak Bearer**（`kyuubi.frontend.protocols=REST`、Thrift 段移除、`kyuubi.authentication=CUSTOM` + `custom.bearer.class`、`administrators=admin`、session sign 禁用），以 `assets/kyuubi/kyuubi-defaults.conf` 实际内容与 [keycloak-kyuubi-rest-plan.md](./keycloak-kyuubi-rest-plan.md) 第 6 节为准。
+
 ```properties
 # Kyuubi Server frontends (bind inside container; host ports are 127.0.0.1 only)
 kyuubi.frontend.bind.host=0.0.0.0
@@ -280,8 +288,10 @@ export KYUUBI_JAVA_OPTS="-Xmx512m -XX:MaxMetaspaceSize=256m -XX:+UseG1GC -XX:+Ex
 
 ### 6.6 认证、授权与最小权限边界
 
+> **当前状态注记**：本节“NONE 认证”描述已过时——Kyuubi 身份现由 Keycloak Bearer token 决定（用户不可自报），详见 [keycloak-kyuubi-rest-plan.md](./keycloak-kyuubi-rest-plan.md)。Ranger 授权边界描述仍然有效。
+
 - Kyuubi `NONE` 认证只适用于本机演示。任何能访问 10009 的客户端都可声明任意用户名，因此**不能**把本环境当作安全隔离环境暴露到网络中。
-- `admin` 是 Ranger 内置且被 `lh-admin-data` 授予全量的用户；`analyst` 仅被授予 `analytics` 的 `select` 且 `email` 列显式拒绝；`hive` 是 Ranger 中已存在但无任何允许策略的用户，用于验证默认拒绝。
+- `admin` 是 Ranger 内置且被 `lh-admin-data` 授予全量的用户；`analyst` 仅被授予 `analytics` 的 `select`，`analytics.customers.email` 通过 Masking 策略 `lh-analyst-mask-email`（`MASK_HASH`）脱敏（2026-12-27 前为显式拒绝）；`hive` 是 Ranger 中已存在但无任何允许策略的用户，用于验证默认拒绝。
 - 不修改 Ranger 服务定义与 5 条 `lh-*` 策略。唯一的 Ranger 变更是收紧三条 Admin 自动默认策略中的 public allow 项为 admin-only（不删除策略、不改资源、策略总数仍 11）；由 `ranger-setup.py` 幂等维护，并在 verify 中以 `no-public-default-access` 检查。详见 [Ranger 方案](./ranger-deploy-plan.md) 6.4/14.4。
 - 本次不新增 Ranger 用户；剩余 6 条 Admin 默认策略仍保留（其中三条已收紧 public 项），其他默认项仍授予 `spark`/`{OWNER}`，属已知遗留（见 Ranger 方案）。
 
@@ -327,13 +337,13 @@ INSERT OVERWRITE polaris.finance.accounts VALUES
 | K4 | 管理员读 | `SELECT id,name,email FROM analytics.customers ORDER BY id` | 返回 3 行，含 email；`finance.accounts` 也可读 |
 | K5 | 管理员写 | `INSERT` / `CREATE` 由种子步骤覆盖；可再加临时 `CREATE TABLE analytics.admin_probe` | 成功；证明 admin 全量策略在 Spark/Iceberg 上生效 |
 | K6 | analyst 表级读 | `SELECT id,name FROM analytics.customers ORDER BY id` | 成功返回 3 行（不允许的列未出现） |
-| K7 | analyst 列拒绝 | `SELECT email FROM analytics.customers`；`SELECT * FROM analytics.customers` | 均失败，错误含 Ranger/Access denied 语义；不得返回 email |
+| K7 | analyst 列脱敏 | `SELECT email FROM analytics.customers`；`SELECT * FROM analytics.customers` | 均成功；email 为 `MASK_HASH`（32 位 MD5），不得返回原始 email；`id`/`name` 正常 |
 | K8 | analyst 表拒绝 | `SELECT * FROM finance.accounts` | 失败；不得返回任何行 |
 | K9 | analyst 写/DDL 拒绝 | `UPDATE analytics.write_probe ...`、`INSERT INTO analytics.write_probe ...`、`DROP TABLE analytics.write_probe`、`CREATE TABLE analytics.should_fail ...` | 均失败；`write_probe` 仍存在且数据不变；`should_fail` 不存在 |
 | K10 | 元数据 `_any` | analyst：`USE analytics; SHOW TABLES;`；`SHOW DATABASES;`；`USE finance`；`SHOW TABLES IN finance` | `USE`/`SHOW TABLES` 成功；`SHOW DATABASES` 只显示可访问的 `analytics`，不得显示 `finance`；`USE finance` 与 `SHOW TABLES IN finance` 必须失败且含拒绝语义 |
 | K11 | 默认拒绝 | 用户 `hive`：`SELECT * FROM analytics.customers` | 失败；`hive` 在 Ranger 无允许策略 |
 | K12 | 引擎隔离/复用 | 分别以 admin、analyst 连接，观察工作目录/进程；同一用户重复查询 | admin/analyst 各自独立引擎；同用户复用；10 分钟空闲后引擎退出（可缩短等待或只验证配置/日志） |
-| K13 | 配置绕过 | ① 连接参数尝试携带 `spark.sql.optimizer.excludedRules`（如 beeline `--hiveconf` 或 JDBC URL 参数，按实际支持方式）；② 会话内 `SET spark.sql.optimizer.excludedRules=...`；③ `SET spark.sql.extensions=...` | ① 被 Kyuubi restrict 拒绝或连接失败；②③ 被阻止/报错；后续查询仍受 Ranger 控制 |
+| K13 | 配置绕过 | ① 连接参数尝试携带 `spark.sql.optimizer.excludedRules`（如 beeline `--hiveconf` 或 JDBC URL 参数，按实际支持方式）；② 会话内 `SET spark.sql.optimizer.excludedRules=...`；③ `SET spark.sql.extensions=...` | ① 被 Kyuubi restrict 拒绝或连接失败；② 即使 `SET` 被接受，后续查询仍受 Ranger 控制（email 仍为 `MASK_HASH`）；③ 被拒绝/阻止；hive 仍被拒 |
 | K14 | 幂等重启 | 重复 `bash kyuubi-server/up.sh`；`podman restart lakehouse_kyuubi_kyuubi_1`；删除并重建该容器 | 每次退出 0；种子无重复；数据仍在；verify 通过；不重启/不影响基础层与 Ranger |
 | K15 | 边界与无副作用 | 检查 Ranger 策略数仍为 11（5 条 `lh-*`）、已知 Admin 默认策略无 public allow 项、审计仍关闭、8983 未监听、`POLARIS`/`ranger` 库正常；`git status` 无提交 | 仅允许本阶段批准的“默认策略 public 项收紧为 admin-only”；服务定义与 `lh-*` 未变；无 Solr；不中断既服务；无 staged/commit；旧文件与旧卷未动 |
 
@@ -422,6 +432,8 @@ INSERT OVERWRITE polaris.finance.accounts VALUES
 - 无新增数据卷、无新增数据库，因此无数据库对象级回滚需要。
 
 ## 12. 执行结果
+
+> **历史结果说明**：本节记录的是 **NONE + Thrift/beeline 阶段**（verify 38 PASS 基线）的真实执行结果，保留不改写；该阶段已被 Keycloak + REST-only 改造取代（当前基线 verify 49 PASS、lead 独立复核 27 PASS，见文首注记与 [keycloak-kyuubi-rest-plan.md](./keycloak-kyuubi-rest-plan.md) 第 10 节）。其中 Ranger/AuthZ/内存等与认证无关的结论仍适用。
 
 ### 12.1 结论
 

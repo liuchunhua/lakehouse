@@ -215,17 +215,18 @@ services:
 
 #
 # Kyuubi 1.13.0 + Spark 3.5.10 layer (docs/kyuubi-spark-deploy-plan.md):
-# single derived image (Spark base + Kyuubi release); Kyuubi launches per-user
-# local Spark engines. No new volumes, no cross-service depends_on;
-# orchestrated by kyuubi-server/up.sh.
-# Local development only: kyuubi.authentication=NONE, ports bound to
-# 127.0.0.1 only. Do not expose outside this host.
+# single derived image (Spark base + Kyuubi release). Engines are shared at
+# GROUP level since 2026-12-27 (every user -> group `spark` -> ONE Spark engine
+# in this container) instead of one engine per user, which OOM-killed engines
+# as soon as a 4th principal opened a session. No new volumes, no cross-service
+# depends_on; orchestrated by kyuubi-server/up.sh.
+# Local development only: Kyuubi REST authenticates Keycloak Bearer tokens;
+# ports are bound to 127.0.0.1 only. Do not expose outside this host.
 #
   kyuubi:
     image: localhost/kyuubi-spark:1.13.0
     hostname: kyuubi
     ports:
-      - "127.0.0.1:10009:10009"
       - "127.0.0.1:10099:10099"
     environment:
       HOME: /home/kyuubi
@@ -237,6 +238,17 @@ services:
       SPARK_HOME: /opt/spark
       JAVA_HOME: /opt/java/openjdk
       AWS_REGION: us-west-2
+      KEYCLOAK_ISSUER: http://127.0.0.1:8080/realms/lakehouse
+      KEYCLOAK_JWKS_URI: http://keycloak:8080/realms/lakehouse/protocol/openid-connect/certs
+      KEYCLOAK_AUDIENCE: kyuubi
+      KEYCLOAK_ALLOWED_AZP: kyuubi-rest,kyuubi-local-cli,kyuubi-automation
+      # Engine group mapping (KeycloakEngineGroupMapping, static mode): every
+      # authenticated user -> Engine group `spark`, i.e. ONE shared Spark engine.
+      # Environment (not kyuubi-defaults.conf) because the Engine's Ranger
+      # AccessRequest also resolves groups and only env reaches both processes.
+      KEYCLOAK_ENGINE_GROUP_MODE: "static"
+      KEYCLOAK_ENGINE_GROUP_STATIC_MAP: "admin=spark;analyst=spark;hive=spark"
+      KEYCLOAK_ENGINE_GROUP_DEFAULT: "spark"
     volumes:
       - ../assets/kyuubi/kyuubi-defaults.conf:/opt/kyuubi/conf/kyuubi-defaults.conf:ro
       - ../assets/kyuubi/kyuubi-env.sh:/opt/kyuubi/conf/kyuubi-env.sh:ro
@@ -244,14 +256,52 @@ services:
       - ../jars/iceberg-spark-runtime-3.5_2.12-1.12.0.jar:/opt/spark/jars/iceberg-spark-runtime-3.5_2.12-1.12.0.jar:ro
       - ../jars/iceberg-aws-bundle-1.12.0.jar:/opt/spark/jars/iceberg-aws-bundle-1.12.0.jar:ro
       - ../jars/kyuubi-spark-authz-shaded_2.12-1.13.0.jar:/opt/spark/jars/kyuubi-spark-authz-shaded_2.12-1.13.0.jar:ro
+      - ../jars/kyuubi-auth-keycloak-1.0.0.jar:/opt/kyuubi/jars/kyuubi-auth-keycloak-1.0.0.jar:ro
+      # Same JAR mounted twice: the Server classpath is /opt/kyuubi/jars/* (bin/kyuubi
+      # globs it) while the Engine classpath is /opt/spark/jars/* (spark-submit).
+      # Both need the class: the Server routes sessions by primary group, and the
+      # Engine's Ranger AccessRequest calls UGI.getGroupNames on every statement.
+      - ../jars/keycloak-engine-group-mapping-1.0.0.jar:/opt/kyuubi/jars/keycloak-engine-group-mapping-1.0.0.jar:ro
+      - ../jars/keycloak-engine-group-mapping-1.0.0.jar:/opt/spark/jars/keycloak-engine-group-mapping-1.0.0.jar:ro
       - ../kyuubi-server/seed.sql:/opt/kyuubi/seed.sql:ro
     mem_limit: 3g
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/10009'"]
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/10099'"]
       interval: 10s
       timeout: 5s
       retries: 30
       start_period: 20s
+
+#
+# Keycloak 26.8.4 authentication layer (reuses the existing PostgreSQL
+# instance; database `keycloak`, role `keycloak`; see keycloak/up.sh).
+# Local development only: HTTP on 127.0.0.1:8080. The management port 9000 is
+# internal (host 9000 belongs to MinIO). No new volume, no depends_on.
+#
+  keycloak:
+    image: docker.1ms.run/keycloak/keycloak:26.8.4
+    hostname: keycloak
+    command: ["start-dev", "--http-port", "8080"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - ../keycloak/.keycloak.env
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_HTTP_ENABLED: "true"
+      KC_HTTP_PORT: "8080"
+      KC_HOSTNAME: http://127.0.0.1:8080
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080'"]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+      start_period: 60s
 
 volumes:
   minio-data:
